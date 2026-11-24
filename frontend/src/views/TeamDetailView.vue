@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTeamsStore, DEFAULT_DIAGNOSIS_POLICY, type TeamDetail, type TeamDiagnosisPolicy } from '@/stores/teams'
 import { useRbacStore } from '@/stores/rbac'
@@ -132,21 +132,36 @@ async function saveTeam() {
 const policyErr = ref('')
 const policyMsg = ref('')
 const policyForm = ref<TeamDiagnosisPolicy>({ ...DEFAULT_DIAGNOSIS_POLICY })
+/* 保存提示 3 秒后自动消失; 重复保存在计时未结束时重新开始计时 */
+let policyMsgTimer: ReturnType<typeof setTimeout> | null = null
+function clearPolicyMsg() {
+  if (policyMsgTimer) {
+    clearTimeout(policyMsgTimer)
+    policyMsgTimer = null
+  }
+  policyMsg.value = ''
+}
+function flashPolicySaved() {
+  clearPolicyMsg()
+  policyMsg.value = '已保存'
+  policyMsgTimer = setTimeout(clearPolicyMsg, 2000)
+}
+onUnmounted(clearPolicyMsg)
 /* 进入页签时回填已保存策略 */
 watch([tab, team], () => {
   if (tab.value !== 'chat' || !team.value) return
   policyForm.value = { ...DEFAULT_DIAGNOSIS_POLICY, ...(team.value.diagnosisPolicy ?? {}) }
   policyErr.value = ''
-  policyMsg.value = ''
+  clearPolicyMsg()
 })
 async function savePolicy() {
   if (!team.value) return
   policyErr.value = ''
-  policyMsg.value = ''
+  clearPolicyMsg()
   try {
     await teamsStore.updateDiagnosisPolicy(team.value.id, policyForm.value)
     await loadTeam()
-    policyMsg.value = '已保存'
+    flashPolicySaved()
   } catch (e) {
     policyErr.value = apiError(e)
   }
