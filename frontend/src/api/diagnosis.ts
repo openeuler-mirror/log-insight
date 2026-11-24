@@ -26,6 +26,18 @@ export interface AgentStatus {
   permission: string
   models: string[]
   skills: AgentSkill[]
+  /* 已部署智能体: 当前使用 + 可选清单 */
+  agentId: string
+  agentName: string
+  agents: AgentOption[]
+}
+
+export interface AgentOption {
+  id: string
+  name: string
+  description: string
+  builtin: boolean
+  available: boolean
 }
 
 export interface AgentProvider {
@@ -215,8 +227,11 @@ export interface FileRef {
 export const agentStatus = (teamId?: number) =>
   get<AgentStatus>('/diagnosis/status', teamId ? { team_id: teamId } : undefined)
 export const fetchCatalog = () => get<CatalogResult>('/diagnosis/catalog')
-export const saveTeamSelection = (body: { team_id: number; model_row_id: number; reasoning?: string }) =>
+export const saveTeamSelection = (body: { team_id: number; model_row_id: number; reasoning?: string; agent_id?: string }) =>
   put<AgentStatus>('/diagnosis/selection', body)
+export const listAgents = () => get<{ agents: AgentOption[] }>('/diagnosis/agents')
+export const createAgent = (body: { name: string; description?: string }) =>
+  post<AgentOption>('/diagnosis/agents', body)
 export const listProviders = () => get<AgentProvider[]>('/diagnosis/providers')
 export const saveProviderConnection = (provider: string, body: ProviderConnectionPayload) =>
   put<AgentProvider>(`/diagnosis/providers/${provider}`, body)

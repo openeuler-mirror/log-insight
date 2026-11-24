@@ -103,5 +103,6 @@ class DiagnosisUserTeamSelection(Base):
     model_row_id: Mapped[int | None] = mapped_column(
         ForeignKey("team_llm_models.id", ondelete="SET NULL"), nullable=True)
     reasoning: Mapped[str] = mapped_column(String(16), default="")
+    agent_id: Mapped[str] = mapped_column(String(64), default="")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

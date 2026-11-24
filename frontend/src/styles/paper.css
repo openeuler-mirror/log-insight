@@ -163,7 +163,7 @@
 
 /* ---------- 阅读栏：700px 可读行宽 ---------- */
 .shell--paper .chat .chat-head {
-  height: 40px;
+  height: 42px;
   background: #ffffff;
   border-bottom: 1px solid #eaeaec;
 }
@@ -525,7 +525,7 @@
   background: #f7f7f8;
 }
 .shell--paper .sidebar .side-sec-head {
-  height: 30px;
+  height: 42px;
   padding: 0 8px 0 10px;
 }
 .shell--paper .sidebar .side-sec-title {

@@ -17,6 +17,8 @@ class DiagnosisSession(Base):
     title: Mapped[str] = mapped_column(String(120), default="新的诊断")
     dsh_session_id: Mapped[str] = mapped_column(String(128), default="")
     model: Mapped[str] = mapped_column(String(128), default="")
+    # 会话使用的已部署智能体 (agents 目录下的 id), 空=默认智能体
+    agent: Mapped[str] = mapped_column(String(64), default="")
     team_id: Mapped[int | None] = mapped_column(
         ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True)
     provider: Mapped[str] = mapped_column(String(32), default="")

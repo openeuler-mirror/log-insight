@@ -50,6 +50,7 @@ _GUARDS: list[tuple[str, str]] = [
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS provider VARCHAR(32) NOT NULL DEFAULT ''", "diagnosis_sessions.provider"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS model_name VARCHAR(128) NOT NULL DEFAULT ''", "diagnosis_sessions.model_name"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS reasoning VARCHAR(16) NOT NULL DEFAULT ''", "diagnosis_sessions.reasoning"),
+    ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS agent VARCHAR(64) NOT NULL DEFAULT ''", "diagnosis_sessions.agent"),
     ("CREATE INDEX IF NOT EXISTS ix_diagnosis_sessions_team_id ON diagnosis_sessions (team_id)", "diagnosis_sessions.team_id 索引"),
     # 知识库: 团队 Rerank + 诊断会话勾选
     ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS kb_rerank_config JSONB DEFAULT '{}'::jsonb", "teams.kb_rerank_config"),
@@ -64,6 +65,8 @@ _GUARDS: list[tuple[str, str]] = [
     ("ALTER TABLE kb_documents ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_documents.rel_path"),
     ("ALTER TABLE kb_ingest_items ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_ingest_items.rel_path"),
     ("CREATE INDEX IF NOT EXISTS ix_kb_documents_rel_path ON kb_documents (rel_path varchar_pattern_ops)", "kb_documents.rel_path 前缀索引"),
+    # 智能诊断: 已部署智能体选择
+    ("ALTER TABLE diagnosis_user_team_selections ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64) NOT NULL DEFAULT ''", "diagnosis_user_team_selections.agent_id"),
     ("""CREATE TABLE IF NOT EXISTS team_embed_models (
         id SERIAL PRIMARY KEY,
         team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,

@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     AGENT_ENABLED: bool = True
     AGENT_ACP_CMD: str = "dsh --profile acp"       # 官方 DSH ACP 服务端 (JSON-RPC stdio)
     AGENT_HARNESS_DIR: str = "./harness"           # 仓库内 skills / AGENTS.md
+    AGENT_AGENTS_DIR: str = ""                     # 已部署智能体目录; 空=harness/agents
     AGENT_MODEL: str = "deepseek-flash"
     AGENT_API_KEY: str = ""                        # 留空时回退 DEEPSEEK_API_KEY 环境变量
     AGENT_API_BASE: str = ""

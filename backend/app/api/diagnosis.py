@@ -39,6 +39,8 @@ from app.modules.agent.discovery import discover_models
 from app.modules.agent.probe import reasoning_options
 from app.modules.agent.providers import (PROVIDERS, default_model, display_name,
                                          normalize_model, spec_of)
+from app.modules.agent.registry import (DEFAULT_AGENT_ID, create_agent, get_agent,
+                                        list_agents)
 from app.modules.agent.service import (Attachment, list_skills, normalize_usage,
                                        runtime_ready, stream_prompt, workspace_dir)
 from app.modules.agent.trace import read_tool_trace
@@ -105,6 +107,7 @@ class SendMessage(BaseModel):
     files: list[FileRef] = Field(default_factory=list)
     model_row_id: int | None = None
     reasoning: str = ""
+    agent_id: str = ""
 
 
 class BatchDeleteSessionsIn(BaseModel):
@@ -115,6 +118,12 @@ class TeamSelectionIn(BaseModel):
     team_id: int
     model_row_id: int
     reasoning: str = ""
+    agent_id: str = ""
+
+
+class CreateAgentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=300)
 
 
 class AgentSelectionIn(BaseModel):
@@ -281,6 +290,11 @@ def _config_status(cfg: DiagnosisUserConfig | None,
     }
 
 
+def _agent_options() -> list[dict]:
+    """已部署智能体清单: 默认智能体 + agents 目录扫描结果."""
+    return [profile.as_dict() for profile in list_agents()]
+
+
 async def _team_selection(db: AsyncSession, user: User, team_id: int):
     return await db.get(DiagnosisUserTeamSelection, (user.id, team_id))
 
@@ -306,6 +320,9 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
         "permission": settings.AGENT_PERMISSION_MODE,
         "models": [],
         "skills": list_skills(),
+        "agentId": DEFAULT_AGENT_ID,
+        "agentName": "",
+        "agents": _agent_options(),
     }
     runtime_ok, runtime_reason = runtime_ready()
     if not runtime_ok:
@@ -329,6 +346,17 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
     out["teamId"] = team.id
     out["teamName"] = team.name
     sel = selections.get(team.id)
+    # 当前团队使用的智能体: 选择记录优先, 否则默认智能体
+    profile = get_agent(sel.agent_id) if sel and sel.agent_id else None
+    if profile is None:
+        profile = get_agent(DEFAULT_AGENT_ID)
+    if profile is not None:
+        out["agentId"] = profile.id
+        out["agentName"] = profile.name
+        out["skills"] = list_skills(profile.id)
+        if not profile.available:
+            out["reason"] = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
+            return out
     row = None
     prow = None
     if sel and sel.model_row_id:
@@ -604,26 +632,51 @@ async def model_catalog(db: Annotated[AsyncSession, Depends(get_db)],
 async def update_selection(body: TeamSelectionIn,
                            db: Annotated[AsyncSession, Depends(get_db)],
                            user: Annotated[User, Depends(get_current_user)]):
-    """保存用户在某团队下的模型选择 (切换团队时各自记忆)."""
+    """保存用户在某团队下的模型与智能体选择 (切换团队时各自记忆)."""
     resolved = await resolve_team_model(db, user, body.team_id, body.model_row_id)
     if not resolved.ok:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, resolved.error)
+    agent_id = (body.agent_id or "").strip()
+    profile = get_agent(agent_id) if agent_id else None
+    if agent_id and profile is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "智能体不存在或已删除")
     reasoning = (body.reasoning or "").strip().lower()
     sel = await _team_selection(db, user, body.team_id)
     if sel is None:
         sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=body.team_id)
     changed = sel.model_row_id != resolved.model_row_id
     sel.model_row_id = resolved.model_row_id
+    if profile is not None:
+        # 记录显式选择的智能体; 未选择时保持原值 (空=默认智能体)
+        if (sel.agent_id or DEFAULT_AGENT_ID) != profile.id:
+            changed = True
+        sel.agent_id = profile.id
     sel.reasoning = reasoning if reasoning in THINKING_LEVELS else ""
     sel.updated_at = datetime.now(timezone.utc)
     db.add(sel)
     if changed:
-        # 换模型后重建 DSH 会话, 避免沿用旧路由
+        # 换模型/智能体后重建 DSH 会话, 避免沿用旧路由或旧指令
         await db.execute(sa_update(DiagnosisSession).where(
             DiagnosisSession.user_id == user.id,
             DiagnosisSession.team_id == body.team_id).values(dsh_session_id=""))
     await db.commit()
     return await _team_status(db, user, body.team_id)
+
+
+@router.get("/agents")
+async def agent_catalog(user: Annotated[User, Depends(get_current_user)]):
+    """已部署智能体清单 (默认智能体 + agents 目录), 所有登录用户可见."""
+    return {"agents": _agent_options()}
+
+
+@router.post("/agents", status_code=status.HTTP_201_CREATED)
+async def add_agent(body: CreateAgentIn,
+                    user: Annotated[User, Depends(get_current_user)]):
+    """平台管理员新增智能体: 在 agents 目录生成骨架, 下次扫描即生效."""
+    if not is_platform_admin(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅平台管理员可新增智能体")
+    profile = create_agent(name=body.name.strip(), description=body.description.strip())
+    return profile.as_dict()
 
 
 @router.get("/providers", deprecated=True)
@@ -980,12 +1033,27 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
         reasoning = sess.reasoning   # 继续历史会话: 沿用当时的推理强度
     if not reasoning and sel is not None:
         reasoning = sel.reasoning or ""
+    # 智能体: 显式传入 > 团队记忆 > 会话记录 > 默认
+    requested_agent = (body.agent_id or "").strip()
+    profile = get_agent(requested_agent) if requested_agent else None
+    if profile is None:
+        remembered = ((sel.agent_id if sel else "") or sess.agent or DEFAULT_AGENT_ID)
+        profile = get_agent(remembered) or get_agent(DEFAULT_AGENT_ID)
+    agent_id = profile.id if profile is not None else DEFAULT_AGENT_ID
     if body.model_row_id and team_id and resolved and resolved.ok:
         sel = await _team_selection(db, user, team_id)
         if sel is None:
             sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=team_id)
         sel.model_row_id = resolved.model_row_id
         sel.reasoning = reasoning
+        sel.updated_at = datetime.now(timezone.utc)
+        db.add(sel)
+
+    if body.agent_id and team_id:
+        sel = await _team_selection(db, user, team_id)
+        if sel is None:
+            sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=team_id)
+        sel.agent_id = agent_id
         sel.updated_at = datetime.now(timezone.utc)
         db.add(sel)
 
@@ -999,6 +1067,11 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
         sess.model = resolved.model
         sess.model_name = resolved.model_name
         sess.reasoning = reasoning
+    if profile is not None:
+        if sess.agent and sess.agent != agent_id:
+            # 换智能体后重建 DSH 会话, 避免沿用旧指令上下文
+            sess.dsh_session_id = ""
+        sess.agent = agent_id
     sess.updated_at = datetime.now(timezone.utc)
 
     user_msg = DiagnosisMessage(
@@ -1012,9 +1085,11 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
     await db.commit()
     await db.refresh(user_msg)
 
-    ready, reason = runtime_ready()
+    ready, reason = runtime_ready(agent_id)
     if not ready:
         block_reason = reason
+    elif profile is not None and not profile.available:
+        block_reason = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
     elif resolved is None or not resolved.ok:
         block_reason = resolved.error if resolved else "请先在团队「大模型」中启用模型"
     elif not key:
@@ -1065,7 +1140,7 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
                                       api_key=key, model=model, provider=provider,
                                       model_name=model_name,
                                       api_base=api_base, protocol=protocol,
-                                      reasoning=reasoning,
+                                      reasoning=reasoning, agent_id=agent_id,
                                       kb_selected=bool(kb_ids)):
             etype = ev.get("type")
             if etype in ("text", "thought"):

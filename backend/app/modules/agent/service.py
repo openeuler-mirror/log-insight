@@ -15,6 +15,7 @@ from typing import AsyncIterator
 from app.core.config import get_settings
 from app.modules.agent.acp import AcpConnection, AcpError, build_env
 from app.modules.agent.providers import route_of, spec_of
+from app.modules.agent.registry import DEFAULT_AGENT_ID, get_agent
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -41,23 +42,27 @@ class StreamState:
 
 
 # ---------- 运行时状态 ----------
-def runtime_ready() -> tuple[bool, str]:
+def runtime_ready(agent_id: str = DEFAULT_AGENT_ID) -> tuple[bool, str]:
     """返回 (运行时是否可用, 不可用原因); 模型密钥由调用方按用户校验."""
     if not settings.AGENT_ENABLED:
         return False, "智能诊断未启用"
-    argv = shlex.split(settings.AGENT_ACP_CMD)
+    profile = get_agent(agent_id)
+    if profile is None:
+        return False, "智能体不存在或已删除"
+    argv = shlex.split(profile.command)
     if not argv or shutil.which(argv[0]) is None:
-        return False, f"运行时未安装: {settings.AGENT_ACP_CMD}"
+        return False, f"智能体运行时未安装: {profile.command}"
     return True, ""
 
 
-def harness_dir() -> Path:
-    return Path(settings.AGENT_HARNESS_DIR)
+def harness_dir(agent_id: str = DEFAULT_AGENT_ID) -> Path:
+    profile = get_agent(agent_id)
+    return profile.directory if profile else Path(settings.AGENT_HARNESS_DIR)
 
 
-def list_skills() -> list[dict]:
-    """读取 harness/skills 下的技能目录索引."""
-    root = harness_dir() / "skills"
+def list_skills(agent_id: str = DEFAULT_AGENT_ID) -> list[dict]:
+    """读取该智能体目录下 skills 的技能索引."""
+    root = harness_dir(agent_id) / "skills"
     out: list[dict] = []
     if not root.is_dir():
         return out
@@ -88,29 +93,41 @@ def _frontmatter(text: str) -> dict[str, str]:
 
 
 # ---------- 工作区 ----------
-def workspace_dir(session_id: str) -> Path:
+def _ensure_link(link: Path, target: Path) -> None:
+    """建立指向 harness/智能体目录的软链; 切换智能体时替换旧链接."""
+    if not target.exists():
+        return
+    if link.is_symlink():
+        try:
+            if link.resolve() == target.resolve():
+                return
+            link.unlink()
+        except OSError:
+            logger.warning("无法替换工作区软链: %s -> %s", link, target)
+            return
+    elif link.exists():
+        return
+    try:
+        os.symlink(target.resolve(), link)
+    except OSError:
+        logger.warning("无法创建工作区软链: %s -> %s", link, target)
+
+
+def workspace_dir(session_id: str, agent_id: str = DEFAULT_AGENT_ID) -> Path:
     ws = (Path(settings.DATA_DIR) / "diagnosis" / str(session_id)).resolve()
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "uploads").mkdir(exist_ok=True)
-    # 仓库内 harness: .dsh/skills 与 AGENTS.md 通过软链接注入工作区
-    src = harness_dir()
+    # 智能体目录: .dsh/skills 与 AGENTS.md 通过软链接注入工作区
+    src = harness_dir(agent_id)
     if src.is_dir():
         for name, target in ((".dsh", src), ("AGENTS.md", src / "AGENTS.md")):
-            link = ws / name
-            if target.exists() and not link.exists():
-                try:
-                    os.symlink(target.resolve(), link)
-                except OSError:
-                    logger.warning("无法创建工作区软链: %s -> %s", link, target)
+            _ensure_link(ws / name, target)
         # DSH 只扫描 $DSH_HOME/skills，不读工作区根上的 .dsh 软链
         skills = ws / "home" / ".dsh" / "skills"
         target = src / "skills"
-        if target.is_dir() and not skills.exists():
+        if target.is_dir():
             skills.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.symlink(target.resolve(), skills)
-            except OSError:
-                logger.warning("无法创建技能目录软链: %s -> %s", skills, target)
+            _ensure_link(skills, target)
     return ws
 
 
@@ -402,10 +419,16 @@ async def stream_prompt(
     api_base: str = "",
     protocol: str = "messages",
     reasoning: str = "",
+    agent_id: str = DEFAULT_AGENT_ID,
     kb_selected: bool = False,
 ) -> AsyncIterator[dict]:
     """运行一轮诊断, 产出标准化事件; 结束事件携带最新 dsh 会话 id 与用量."""
-    ready, reason = runtime_ready()
+    profile = get_agent(agent_id)
+    if profile is None:
+        yield {"type": "error", "message": "智能体不存在或已删除"}
+        return
+    agent_id = profile.id
+    ready, reason = runtime_ready(agent_id)
     if not ready:
         yield {"type": "error", "message": reason}
         return
@@ -416,13 +439,13 @@ async def stream_prompt(
     if not model:
         yield {"type": "error", "message": "请先选择模型"}
         return
-    command = settings.AGENT_ACP_CMD
+    command = profile.command or settings.AGENT_ACP_CMD
     argv = shlex.split(command)
     if not argv or shutil.which(argv[0]) is None:
         yield {"type": "error", "message": f"运行时未安装: {command}"}
         return
 
-    ws = workspace_dir(session_id)
+    ws = workspace_dir(session_id, agent_id)
     rels = sync_attachments(ws, attachments)
     names = {a.task_id: a.task_name for a in attachments}
     has_kb = (ws / "kb_context.md").is_file()

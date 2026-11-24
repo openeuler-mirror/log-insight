@@ -6,6 +6,7 @@ import DiagnosisFileTree from '@/components/DiagnosisFileTree.vue'
 import DiagnosisFileReader from '@/components/DiagnosisFileReader.vue'
 import DiagnosisInspector from '@/components/DiagnosisInspector.vue'
 import ComposerModelMenu from '@/components/diagnosis/ComposerModelMenu.vue'
+import ComposerAgentMenu from '@/components/diagnosis/ComposerAgentMenu.vue'
 import ComposerKbMenu from '@/components/diagnosis/ComposerKbMenu.vue'
 import ComposerTaskDock from '@/components/diagnosis/ComposerTaskDock.vue'
 import AssistantTurn from '@/components/diagnosis/AssistantTurn.vue'
@@ -52,15 +53,29 @@ import {
 /* ---------------- 侧栏 / 日志面板宽度 ---------------- */
 const LEFT_MIN = 240
 const LEFT_MAX = 400
+const LEFT_DEFAULT = 276
 const DRAWER_MIN = 360
-const DRAWER_MAX = 760
+const DRAWER_DEFAULT = 560
+/* 任意一栏都可拖到 20px: 此时以窄条形式展示, 点击窄条展开 */
+const PANE_MIN = 20
+/* 对话栏宽度低于该值时收起为窄条 */
+const CHAT_RAIL_MAX = 240
 
-const leftW = ref(276)
-const leftCollapsed = ref(false)
+const diagEl = ref<HTMLElement | null>(null)
+const chatEl = ref<HTMLElement | null>(null)
+
+const leftW = ref(LEFT_DEFAULT)
 const historyOpen = ref(true)
 const filesOpen = ref(true)
-const drawerW = ref(560)
-const drawerVisible = ref(false)
+const drawerW = ref(DRAWER_DEFAULT)
+/* 折叠前的宽度: 重新展开时恢复 */
+const drawerRestoreW = ref(DRAWER_DEFAULT)
+const chatNarrow = ref(false)
+let chatRO: ResizeObserver | null = null
+
+const leftNarrow = computed(() => leftW.value <= PANE_MIN)
+const drawerNarrow = computed(() => drawerW.value <= PANE_MIN)
+const drawerShown = computed(() => tabs.value.length > 0)
 
 type DragSide = 'left' | 'drawer'
 let dragging: DragSide | null = null
@@ -69,13 +84,28 @@ let dragStartW = 0
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 
+function diagWidth() {
+  return diagEl.value?.clientWidth || window.innerWidth
+}
+/* 中栏上限: 保证右侧对话栏至少留 20px */
+function drawerMax() {
+  return Math.max(PANE_MIN, diagWidth() - leftW.value - 10 - PANE_MIN)
+}
+/* 松开时若小于最小可用宽度: 靠左折叠到 20px, 否则吸附回最小宽度 */
+function snapPane(w: number, min: number) {
+  if (w >= min) return w
+  return w <= (min + PANE_MIN) / 2 ? PANE_MIN : min
+}
+
 function onMove(e: MouseEvent) {
   if (!dragging) return
   const dx = e.clientX - dragStartX
-  if (dragging === 'left') leftW.value = clamp(dragStartW + dx, LEFT_MIN, LEFT_MAX)
-  else drawerW.value = clamp(dragStartW + dx, DRAWER_MIN, DRAWER_MAX)
+  if (dragging === 'left') leftW.value = clamp(dragStartW + dx, PANE_MIN, LEFT_MAX)
+  else drawerW.value = clamp(dragStartW + dx, PANE_MIN, drawerMax())
 }
 function stopDrag() {
+  if (dragging === 'left') leftW.value = snapPane(leftW.value, LEFT_MIN)
+  else if (dragging === 'drawer') drawerW.value = snapPane(drawerW.value, DRAWER_MIN)
   dragging = null
   window.removeEventListener('mousemove', onMove)
   window.removeEventListener('mouseup', stopDrag)
@@ -92,7 +122,28 @@ function startDrag(side: DragSide, e: MouseEvent) {
   document.body.style.userSelect = 'none'
 }
 function toggleLeft() {
-  leftCollapsed.value = !leftCollapsed.value
+  leftW.value = leftNarrow.value ? LEFT_DEFAULT : PANE_MIN
+}
+/* 中栏折叠/展开: 顶栏「日志原文」按钮与栏内 × 共用这两个入口 */
+function closeDrawer() {
+  if (!drawerNarrow.value) drawerRestoreW.value = drawerW.value
+  drawerW.value = PANE_MIN
+  traceOpen.value = false
+  stopTracePoll()
+}
+function reopenDrawer() {
+  if (!tabs.value.length) return
+  drawerW.value = clamp(Math.max(drawerRestoreW.value, DRAWER_MIN), DRAWER_MIN, drawerMax())
+}
+/* 对话栏折叠/展开: 对话宽度由剩余空间决定, 通过中栏让位实现 */
+function expandChat() {
+  const avail = diagWidth() - leftW.value - 10
+  drawerW.value = clamp(avail - 520, PANE_MIN, Math.max(PANE_MIN, avail - PANE_MIN))
+}
+function collapseChat() {
+  if (!drawerShown.value) return
+  const avail = diagWidth() - leftW.value - 10
+  drawerW.value = clamp(avail - PANE_MIN, PANE_MIN, Math.max(PANE_MIN, avail - PANE_MIN))
 }
 
 /* ---------------- 运行状态 / 团队模型 ---------------- */
@@ -147,6 +198,36 @@ async function onModelChange(payload: { teamId: number; modelRowId: number; reas
       team_id: payload.teamId,
       model_row_id: payload.modelRowId,
       reasoning: payload.reasoning,
+    })
+    await loadCatalog()
+  } catch (e) {
+    errorText.value = apiError(e)
+  }
+}
+
+/* 切换智能体: 与模型共用 team selection, 按「用户 + 团队」记忆 */
+function activeModelRowId(): number {
+  const team = catalog.value.find((t) => t.id === status.value?.teamId)
+  if (!team) return 0
+  const byModel = team.models.find(
+    (m) => m.modelId === status.value?.model || m.name === status.value?.modelName,
+  )
+  return byModel?.rowId || team.selection?.modelRowId || team.models[0]?.rowId || 0
+}
+
+async function onAgentChange(agentId: string) {
+  const teamId = status.value?.teamId
+  const rowId = activeModelRowId()
+  if (!teamId || !rowId) {
+    errorText.value = '请先选择可用模型, 再切换智能体'
+    return
+  }
+  try {
+    status.value = await saveTeamSelection({
+      team_id: teamId,
+      model_row_id: rowId,
+      reasoning: status.value?.reasoning || '',
+      agent_id: agentId,
     })
     await loadCatalog()
   } catch (e) {
@@ -511,7 +592,8 @@ function fmtSize(bytes?: number) {
 }
 
 async function openFile(f: Attach, payload?: FilePayload) {
-  drawerVisible.value = true
+  /* 中栏若处于折叠窄条状态, 打开文件时自动展开 */
+  if (drawerNarrow.value) drawerW.value = drawerRestoreW.value
   const cached = fileCache.get(f.id)
   if (cached) {
     if (!tabs.value.some((t) => t.id === f.id)) tabs.value.push(cached)
@@ -592,7 +674,7 @@ async function loadTrace(callId: string) {
 }
 
 function openToolTrace(tool: ToolBlock) {
-  drawerVisible.value = true
+  reopenDrawer()
   traceOpen.value = true
   trace.value = null
   traceError.value = ''
@@ -631,15 +713,7 @@ function closeTab(id: string) {
   if (i < 0) return
   tabs.value.splice(i, 1)
   if (activeTabId.value === id) activeTabId.value = tabs.value[Math.max(0, i - 1)]?.id ?? ''
-  if (!tabs.value.length) drawerVisible.value = false
-}
-function closeDrawer() {
-  drawerVisible.value = false
-  traceOpen.value = false
-  stopTracePoll()
-}
-function reopenDrawer() {
-  if (tabs.value.length) drawerVisible.value = true
+  if (!tabs.value.length) drawerW.value = DRAWER_DEFAULT
 }
 function attachFromReader(tab: ReaderTab) {
   const a: Attach = { id: tab.id, name: tab.name, path: tab.path, size: tab.size }
@@ -1301,7 +1375,7 @@ async function loadTeamScope(teamId: number | null) {
   tabs.value = []
   fileCache.clear()
   activeTabId.value = ''
-  drawerVisible.value = false
+  drawerW.value = DRAWER_DEFAULT
   errorText.value = ''
   try {
     const [st] = await Promise.all([agentStatus(teamId ?? undefined), loadCatalog()])
@@ -1343,12 +1417,21 @@ watch(() => teamsStore.activeTeamId, (id) => {
 onMounted(async () => {
   document.addEventListener('click', closeLocalMenu)
   localPollTimer = window.setInterval(() => void syncLocalChanges(), 4000)
+  /* 观察对话栏实际宽度: 低于阈值时渲染为可点击的窄条 */
+  if (chatEl.value) {
+    chatRO = new ResizeObserver((entries) => {
+      chatNarrow.value = entries[0].contentRect.width <= CHAT_RAIL_MAX
+    })
+    chatRO.observe(chatEl.value)
+  }
   void loadFiles()
   await loadTeamScope(teamsStore.activeTeamId ?? null)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeLocalMenu)
+  chatRO?.disconnect()
+  chatRO = null
   if (localPollTimer !== null) {
     window.clearInterval(localPollTimer)
     localPollTimer = null
@@ -1370,9 +1453,9 @@ const phaseText = computed(() => {
 </script>
 
 <template>
-  <div class="diag">
+  <div ref="diagEl" class="diag">
     <!-- ============ 左: 资料栏 ============ -->
-    <aside v-if="!leftCollapsed" class="sidebar" :style="{ width: leftW + 'px' }">
+    <aside class="sidebar" :class="{ 'is-rail': leftNarrow }" :style="{ width: leftW + 'px' }">
       <!-- 历史会话 -->
       <section class="side-sec side-sec--history" :class="{ 'is-collapsed': !historyOpen }">
         <header class="side-sec-head" @click="historyOpen = !historyOpen">
@@ -1498,16 +1581,19 @@ const phaseText = computed(() => {
           :tools="inspectorTools"
         />
       </section>
+      <div v-if="leftNarrow" class="pane-rail" title="展开资料栏" @click="leftW = LEFT_DEFAULT">
+        <Icon name="chevron-right" :size="13" />
+        <span class="rail-text">资料</span>
+      </div>
     </aside>
     <div
-      v-if="!leftCollapsed"
       class="resizer"
-      title="拖动调整侧栏宽度"
+      title="拖动调整侧栏宽度（最小 20px）"
       @mousedown="startDrag('left', $event)"
     ></div>
 
     <!-- ============ 中: 按需展开的日志原文 ============ -->
-    <aside v-if="drawerVisible" class="drawer" :style="{ width: drawerW + 'px' }">
+    <aside v-if="drawerShown" class="drawer" :class="{ 'is-rail': drawerNarrow }" :style="{ width: drawerW + 'px' }">
       <div class="drawer-head">
         <b>{{ drawerTitle }}</b>
         <span v-if="!traceOpen" class="o-text-3">默认只读</span>
@@ -1543,22 +1629,26 @@ const phaseText = computed(() => {
         @attach="attachFromReader"
         @saved="onFileSaved"
       />
+      <div v-if="drawerNarrow" class="pane-rail" title="展开日志原文" @click="reopenDrawer">
+        <Icon name="chevron-right" :size="13" />
+        <span class="rail-text">日志原文</span>
+      </div>
     </aside>
     <div
-      v-if="drawerVisible"
+      v-if="drawerShown"
       class="resizer resizer--drawer"
-      title="拖动调整日志面板宽度"
+      title="拖动调整日志面板宽度（最小 20px）"
       @mousedown="startDrag('drawer', $event)"
     ></div>
 
     <!-- ============ 右: 诊断对话 ============ -->
-    <main class="chat">
+    <main ref="chatEl" class="chat" :class="{ 'is-rail': chatNarrow }">
       <header class="chat-head">
         <div class="head-left">
           <button
             class="icon-btn"
-            :class="{ 'is-on': !leftCollapsed }"
-            :title="leftCollapsed ? '显示侧栏' : '隐藏侧栏'"
+            :class="{ 'is-on': !leftNarrow }"
+            :title="leftNarrow ? '显示侧栏' : '隐藏侧栏'"
             @click="toggleLeft"
           >
             <Icon name="sidebar" :size="15" />
@@ -1567,10 +1657,19 @@ const phaseText = computed(() => {
           <span v-if="running" class="pill pill--run">诊断中</span>
         </div>
         <div class="head-actions">
-          <button v-if="tabs.length" class="o-btn o-btn--sm log-btn" @click="reopenDrawer">
+          <button
+            v-if="tabs.length"
+            class="o-btn o-btn--sm log-btn"
+            :class="{ 'is-on': !drawerNarrow }"
+            :title="drawerNarrow ? '展开日志原文' : '收起日志原文'"
+            @click="drawerNarrow ? reopenDrawer() : closeDrawer()"
+          >
             <Icon name="file" :size="13" />
             <span class="log-label">日志原文</span>
             <span class="log-count">({{ tabs.length }})</span>
+          </button>
+          <button v-if="drawerShown" class="icon-btn" title="收起对话" @click="collapseChat">
+            <Icon name="chevron-right" :size="15" />
           </button>
         </div>
       </header>
@@ -1739,6 +1838,12 @@ const phaseText = computed(() => {
           ></textarea>
           <div class="composer-bar">
             <div class="composer-left">
+              <ComposerAgentMenu
+                :status="status"
+                :disabled="running"
+                @change="onAgentChange"
+                @created="refreshStatus(status?.teamId ?? undefined)"
+              />
               <ComposerModelMenu
                 :catalog="catalog"
                 :status="composerStatus"
@@ -1786,6 +1891,10 @@ const phaseText = computed(() => {
           </div>
           <ErrorAlert v-if="errorText" :text="errorText" style="margin-top: 8px" @close="errorText = ''" />
         </div>
+      </div>
+      <div v-if="chatNarrow" class="pane-rail" title="展开诊断对话" @click="expandChat">
+        <Icon name="chevron-left" :size="13" />
+        <span class="rail-text">诊断对话</span>
       </div>
     </main>
   </div>
@@ -1948,8 +2057,9 @@ const phaseText = computed(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 34px;
+  height: 42px;
   padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--border);
   cursor: pointer;
   user-select: none;
 }
@@ -2655,12 +2765,42 @@ const phaseText = computed(() => {
 
 .chat {
   flex: 1;
-  min-width: 420px;
+  min-width: 20px;
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--surface);
   container-type: inline-size;
+  overflow: hidden;
+}
+/* 三栏折叠窄条: 最窄 20px, 点击展开 */
+.pane-rail {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  background: var(--surface);
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+}
+.pane-rail:hover {
+  background: var(--surface-3);
+}
+.rail-text {
+  writing-mode: vertical-rl;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+/* 窄条态: 仅显示窄条本身 */
+.sidebar.is-rail > .side-sec,
+.drawer.is-rail > :not(.pane-rail),
+.chat.is-rail > :not(.pane-rail) {
+  display: none;
 }
 .chat-head {
   flex: none;
@@ -2920,18 +3060,21 @@ const phaseText = computed(() => {
 }
 .drawer {
   flex: 0 1 auto;
-  min-width: 300px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--surface);
+  overflow: hidden;
 }
 .drawer-head {
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 14px;
+  height: 42px;
+  padding: 0 14px;
+  box-sizing: border-box;
   border-bottom: 1px solid var(--border);
   background: var(--surface-3);
 }
@@ -2989,24 +3132,6 @@ const phaseText = computed(() => {
 @media (max-width: 1100px) {
   .example-grid {
     grid-template-columns: 1fr;
-  }
-}
-@media (max-width: 1280px) {
-  .diag {
-    position: relative;
-  }
-  .drawer {
-    position: absolute;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    z-index: 60;
-    max-width: 80%;
-    border-radius: 0;
-    box-shadow: 14px 0 32px rgba(15, 23, 42, 0.16);
-  }
-  .resizer--drawer {
-    display: none;
   }
 }
 </style>
