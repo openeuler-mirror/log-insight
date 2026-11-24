@@ -813,19 +813,14 @@ async function onKbChange(payload: { selectedIds: number[]; topK: number }) {
   })
 }
 
-/* 输入框展示当前会话实际使用的模型 (未显式切换时取向会话快照) */
-const composerStatus = computed<AgentStatus | null>(() => {
-  if (!status.value) return null
-  const sess = currentSession.value
-  if (pickedModel.value || !sess?.model) return status.value
-  return {
-    ...status.value,
-    teamId: sess.teamId ?? status.value.teamId,
-    provider: sess.provider || status.value.provider,
-    model: sess.model,
-    modelName: sess.modelName || sess.model,
-    reasoning: sess.reasoning || '',
-  }
+/* 输入框模型 = 我在该团队当前选择的模型; 切换会话不回退到历史会话的旧模型 */
+const activeModel = computed(() => {
+  const s = status.value
+  if (!s?.teamId) return undefined
+  const team = catalog.value.find((t) => t.id === s.teamId)
+  const row = team?.models.find((m) => m.modelId === s.model)
+  if (!row) return undefined
+  return { modelRowId: row.rowId, reasoning: s.reasoning || '' }
 })
 
 async function scrollBottom() {
@@ -1169,7 +1164,7 @@ function send() {
   if (!sid) return
   const { refs, files } = snapshotContext()
   const run = runOf(sid)
-  const model = pickedModel.value ? { ...pickedModel.value } : undefined
+  const model = pickedModel.value ? { ...pickedModel.value } : activeModel.value
   if (run.running) {
     // 正在处理: 进入排队, 当前轮结束或被停止后依次自动发送
     run.queue.push({ id: ++queuedSeq, text, refs, files, model })
@@ -1846,7 +1841,7 @@ const phaseText = computed(() => {
               />
               <ComposerModelMenu
                 :catalog="catalog"
-                :status="composerStatus"
+                :status="status"
                 :disabled="running"
                 @change="onModelChange"
               />
