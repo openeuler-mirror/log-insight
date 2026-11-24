@@ -13,8 +13,8 @@ from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (InviteRequest, MemberInfo, MemberRoleUpdate, NoticeInfo,
-                             TaskInfo, TaskListPage, TeamCreate, TeamDetail, TeamInfo,
-                             TeamUpdate)
+                             TaskInfo, TaskListPage, TeamCreate, TeamDetail,
+                             TeamDiagnosisPolicy, TeamInfo, TeamUpdate)
 from app.core.audit import log_audit
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -27,6 +27,7 @@ from app.models.metric import MetricPoint
 from app.models.task import Report, Task, TaskStatus, TaskType
 from app.models.team import Team, TeamMember, TeamNotice
 from app.models.user import User
+from app.modules.diagnosis.policy import normalize_policy
 
 router = APIRouter(prefix="/teams", tags=["teams"])
 
@@ -128,6 +129,7 @@ async def team_detail(
         created_at=team.created_at, my_role=my_role,
         member_count=agg["members"], task_count=agg["tasks"],
         is_system=team.is_system,
+        diagnosis_policy=TeamDiagnosisPolicy(**normalize_policy(team.diagnosis_policy)),
         members=members, pending_applies=pending_applies)
 
 
@@ -228,6 +230,22 @@ async def update_team(
     agg = (await _team_aggregates(db, [team_id])).get(team_id, {"members": 0, "tasks": 0})
     _, my_role = await load_team_role(db, user, team_id)
     return _team_info(team, agg, my_role)
+
+
+@router.put("/{team_id}/diagnosis-policy", response_model=TeamDiagnosisPolicy)
+async def update_diagnosis_policy(
+    team_id: int,
+    body: TeamDiagnosisPolicy,
+    trio: Annotated[tuple, Depends(require_team_perm("team:role"))],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """配置智能诊断治理策略 (团队管理员): 会话保留期与配额, 默认关闭."""
+    user, team, _ = trio
+    ensure_team_configurable(team, user)
+    team.diagnosis_policy = normalize_policy(body.model_dump())
+    log_audit(db, user, "编辑团队", f"{team.name} / 诊断会话策略", team_id=team_id)
+    await db.commit()
+    return TeamDiagnosisPolicy(**team.diagnosis_policy)
 
 
 @router.delete("/{team_id}")

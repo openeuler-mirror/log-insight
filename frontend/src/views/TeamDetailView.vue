@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useTeamsStore, type TeamDetail } from '@/stores/teams'
+import { useTeamsStore, DEFAULT_DIAGNOSIS_POLICY, type TeamDetail, type TeamDiagnosisPolicy } from '@/stores/teams'
 import { useRbacStore } from '@/stores/rbac'
 import { fmtTime } from '@/parser/types'
 import { TEAM_ROLES, teamRoleById } from '@/rbac/permissions'
@@ -80,7 +80,7 @@ const canViewLlm = computed(() => {
   return can('llm:manage') || (team.value.isSystem && can('llm:use'))
 })
 
-const TAB_KEYS = ['members', 'rules', 'llm', 'usage', 'audit'] as const
+const TAB_KEYS = ['members', 'rules', 'llm', 'chat', 'usage', 'audit'] as const
 type TabKey = (typeof TAB_KEYS)[number]
 const tab = ref<TabKey>((TAB_KEYS as readonly string[]).includes(route.query.tab as string) ? (route.query.tab as TabKey) : 'members')
 
@@ -88,6 +88,7 @@ const tab = ref<TabKey>((TAB_KEYS as readonly string[]).includes(route.query.tab
 const TAB_PERM: Partial<Record<TabKey, string>> = {
   rules: 'rule:view',
   llm: 'llm:manage',
+  chat: 'team:role',
   usage: 'llm:usage',
   audit: 'audit:view',
 }
@@ -124,6 +125,30 @@ async function saveTeam() {
     showEdit.value = false
   } catch (e) {
     saveErr.value = apiError(e)
+  }
+}
+
+/* ---------- 对话页签: 诊断会话策略 ---------- */
+const policyErr = ref('')
+const policyMsg = ref('')
+const policyForm = ref<TeamDiagnosisPolicy>({ ...DEFAULT_DIAGNOSIS_POLICY })
+/* 进入页签时回填已保存策略 */
+watch([tab, team], () => {
+  if (tab.value !== 'chat' || !team.value) return
+  policyForm.value = { ...DEFAULT_DIAGNOSIS_POLICY, ...(team.value.diagnosisPolicy ?? {}) }
+  policyErr.value = ''
+  policyMsg.value = ''
+})
+async function savePolicy() {
+  if (!team.value) return
+  policyErr.value = ''
+  policyMsg.value = ''
+  try {
+    await teamsStore.updateDiagnosisPolicy(team.value.id, policyForm.value)
+    await loadTeam()
+    policyMsg.value = '已保存'
+  } catch (e) {
+    policyErr.value = apiError(e)
   }
 }
 
@@ -295,6 +320,9 @@ async function revoke(userId: number, name: string) {
       <button v-if="canViewLlm" class="o-page-nav__item" :class="{ active: tab === 'llm' }" @click="tab = 'llm'">
         大模型
       </button>
+      <button v-if="can('team:role') && !sysConfigLocked" class="o-page-nav__item" :class="{ active: tab === 'chat' }" @click="tab = 'chat'">
+        对话
+      </button>
       <button v-if="can('llm:usage')" class="o-page-nav__item" :class="{ active: tab === 'usage' }" @click="tab = 'usage'">
         用量
       </button>
@@ -393,6 +421,71 @@ async function revoke(userId: number, name: string) {
       <TeamLlmPanel :team-id="team.id" :readonly="sysConfigLocked" />
     </section>
 
+    <!-- ====== 对话 Tab: 智能诊断会话治理 ====== -->
+    <section v-else-if="tab === 'chat'">
+      <div class="o-card policy-card">
+        <div class="o-card__title">
+          诊断会话策略
+          <span class="hint">保留期与配额，默认关闭</span>
+        </div>
+        <div class="o-form-item">
+          <label class="o-form-item__label">会话保留期</label>
+          <div class="policy-row">
+            <label class="policy-toggle">
+              <input v-model="policyForm.retentionEnabled" type="checkbox" />
+              <span>启用</span>
+            </label>
+            <span class="o-text-3">超过</span>
+            <input
+              v-model.number="policyForm.retentionDays"
+              class="o-input policy-num"
+              type="number"
+              min="1"
+              max="3650"
+              :disabled="!policyForm.retentionEnabled"
+            />
+            <span class="o-text-3">天未更新的会话自动清理（含工作区文件）</span>
+          </div>
+        </div>
+        <div class="o-form-item">
+          <label class="o-form-item__label">配额</label>
+          <div class="policy-row">
+            <label class="policy-toggle">
+              <input v-model="policyForm.quotaEnabled" type="checkbox" />
+              <span>启用</span>
+            </label>
+            <span class="o-text-3">每人最多</span>
+            <input
+              v-model.number="policyForm.maxSessionsPerUser"
+              class="o-input policy-num"
+              type="number"
+              min="1"
+              max="1000"
+              :disabled="!policyForm.quotaEnabled"
+            />
+            <span class="o-text-3">个会话，磁盘</span>
+            <input
+              v-model.number="policyForm.maxDiskMbPerUser"
+              class="o-input policy-num"
+              type="number"
+              min="1"
+              max="1048576"
+              :disabled="!policyForm.quotaEnabled"
+            />
+            <span class="o-text-3">MB</span>
+          </div>
+          <div class="o-text-3 policy-hint">
+            两个开关默认关闭；开启后新建会话与导入本机文件时校验配额，保留期由后台每小时清理一次。
+          </div>
+        </div>
+        <div class="o-row" style="gap: 12px; align-items: center">
+          <button class="o-btn o-btn--primary" @click="savePolicy">保存</button>
+          <span v-if="policyMsg" class="o-badge o-badge--brand">{{ policyMsg }}</span>
+          <span v-if="policyErr" class="o-badge o-badge--danger">{{ policyErr }}</span>
+        </div>
+      </div>
+    </section>
+
     <!-- ====== 用量 Tab ====== -->
     <section v-else-if="tab === 'usage'">
       <TeamUsagePanel :team-id="team.id" :can-view-all="can('llm:usage')" />
@@ -415,6 +508,7 @@ async function revoke(userId: number, name: string) {
           <label class="o-form-item__label">描述</label>
           <input v-model="editForm.desc" class="o-input" />
         </div>
+
         <div v-if="saveErr" class="o-badge o-badge--danger">{{ saveErr }}</div>
         <div class="o-modal__foot">
           <button class="o-btn" @click="showEdit = false">取消</button>
@@ -564,5 +658,31 @@ async function revoke(userId: number, name: string) {
 }
 .role-modal {
   width: 860px;
+}
+.policy-card {
+  max-width: 720px;
+}
+.policy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.policy-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+}
+.policy-num {
+  width: 92px;
+  height: 30px;
+  font-size: 13px;
+}
+.policy-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.6;
 }
 </style>

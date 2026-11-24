@@ -46,6 +46,24 @@ export interface TeamNotice {
 export interface TeamDetail extends TeamInfo {
   members: MemberInfo[]
   pendingApplies: TeamNotice[]
+  diagnosisPolicy?: TeamDiagnosisPolicy
+}
+
+/** 智能诊断治理: 会话保留期与配额 (默认全部关闭) */
+export interface TeamDiagnosisPolicy {
+  retentionEnabled: boolean
+  retentionDays: number
+  quotaEnabled: boolean
+  maxSessionsPerUser: number
+  maxDiskMbPerUser: number
+}
+
+export const DEFAULT_DIAGNOSIS_POLICY: TeamDiagnosisPolicy = {
+  retentionEnabled: false,
+  retentionDays: 30,
+  quotaEnabled: false,
+  maxSessionsPerUser: 50,
+  maxDiskMbPerUser: 2048,
 }
 
 export const useTeamsStore = defineStore('teams', {
@@ -119,6 +137,16 @@ export const useTeamsStore = defineStore('teams', {
     },
     async updateTeam(id: string | number, name: string, desc: string) {
       await put(`/teams/${id}`, { name, desc })
+    },
+    /* 智能诊断策略: 请求体保持后端 snake_case, 响应由 http 层驼峰化 */
+    async updateDiagnosisPolicy(id: string | number, p: TeamDiagnosisPolicy) {
+      await put(`/teams/${id}/diagnosis-policy`, {
+        retention_enabled: p.retentionEnabled,
+        retention_days: p.retentionDays,
+        quota_enabled: p.quotaEnabled,
+        max_sessions_per_user: p.maxSessionsPerUser,
+        max_disk_mb_per_user: p.maxDiskMbPerUser,
+      })
     },
     async deleteTeam(id: string | number) {
       await del(`/teams/${id}`)

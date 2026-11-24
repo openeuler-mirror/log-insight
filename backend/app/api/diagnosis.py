@@ -44,6 +44,8 @@ from app.modules.agent.registry import (DEFAULT_AGENT_ID, create_agent, get_agen
 from app.modules.agent.service import (Attachment, list_skills, normalize_usage,
                                        runtime_ready, stream_prompt, workspace_dir)
 from app.modules.agent.trace import read_tool_trace
+from app.modules.diagnosis.policy import (disk_usage_bytes, enforce_session_quota,
+                                          team_policy)
 from app.modules.diagnosis.team_models import (default_model_row, resolve_team_model,
                                                team_models, user_teams)
 
@@ -532,6 +534,11 @@ async def upload_client_files(
     base = (Path(settings.DATA_DIR) / "diagnosis" / str(s.id) / "client").resolve()
     name = _safe_rel_path(root_name).name if root_name else ""
     budget = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    # 团队磁盘配额: 复用统一策略, 未启用时 limit=0 不校验
+    policy = team_policy(await db.get(Team, s.team_id)) if s.team_id else None
+    disk_limit = (policy["max_disk_mb_per_user"] * 1024 * 1024
+                  if policy and policy["quota_enabled"] else 0)
+    used = await disk_usage_bytes(db, user.id, s.team_id) if disk_limit else 0
     total = 0
     saved = 0
     skipped = 0
@@ -557,6 +564,11 @@ async def upload_client_files(
                         if total > budget:
                             raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                                                 "导入文件总大小超出限制")
+                        if disk_limit and used + total > disk_limit:
+                            raise HTTPException(
+                                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                f"工作区磁盘已超出团队配额（{policy['max_disk_mb_per_user']} MB），"
+                                "请删除旧会话或清理已导入文件")
                         digest.update(chunk)
                         await asyncio.to_thread(out.write, chunk)
                 # 去重: 以实际读到的字节数与内容哈希为准, 不信任 multipart 元数据里的 size
@@ -850,6 +862,7 @@ async def create_session(body: SessionCreate,
                          user: Annotated[User, Depends(get_current_user)]):
     status_info = await _team_status(db, user, body.team_id)
     team_id = int(status_info.get("teamId") or 0) or None
+    await enforce_session_quota(db, user.id, team_id)
     s = DiagnosisSession(
         user_id=user.id, title=(body.title.strip() or "新的诊断"),
         team_id=team_id, provider=status_info.get("provider") or "",

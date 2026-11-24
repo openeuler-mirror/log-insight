@@ -23,6 +23,8 @@ class Team(Base):
     kb_rerank_config: Mapped[dict] = mapped_column(JSONB, default=dict)
     # 系统默认团队 (Free): 注册后自动加入, 大模型/规则配置仅平台管理员可改, 不可删除
     is_system: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 智能诊断治理: 会话保留期与配额 (默认关闭, 仅团队管理员可改)
+    diagnosis_policy: Mapped[dict] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

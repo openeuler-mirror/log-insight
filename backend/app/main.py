@@ -1,6 +1,7 @@
 """API 服务入口: uvicorn app.main:app"""
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 
 from fastapi import FastAPI
@@ -27,6 +28,29 @@ logging.basicConfig(level=logging.DEBUG if get_settings().DEBUG else logging.INF
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
+
+# 诊断会话保留期清理: 每小时扫描一次; Redis 锁保证多实例下只有一个 API 进程执行
+RETENTION_LOCK_KEY = "loginsight:diagnosis_retention"
+RETENTION_INTERVAL_SECONDS = 3600
+
+
+async def _diagnosis_retention_loop(redis: Redis) -> None:
+    """按团队 retention 策略清理过期诊断会话 (策略未启用时为空操作)."""
+    from app.modules.diagnosis.policy import cleanup_expired_sessions
+
+    while True:
+        try:
+            locked = await redis.set(RETENTION_LOCK_KEY, "1",
+                                     nx=True, ex=RETENTION_INTERVAL_SECONDS)
+            if locked:
+                removed = await cleanup_expired_sessions()
+                if removed:
+                    logger.info("诊断会话保留期清理: 删除 %d 条", removed)
+        except Exception:  # noqa: BLE001 清理失败不能影响服务
+            logger.exception("诊断会话保留期清理失败")
+        await asyncio.sleep(RETENTION_INTERVAL_SECONDS)
+
 
 # 演示账号 (密码统一 demo123, 仅演示用; 生产环境 SEED_DEMO_DATA=False 关闭)
 DEMO_USERS = [
@@ -363,7 +387,11 @@ async def lifespan(app: FastAPI):
             await lock_conn.execute(text("SELECT pg_advisory_unlock(823713)"))
             await lock_conn.commit()
     await seed_initial_data()
+    retention_task = asyncio.create_task(_diagnosis_retention_loop(redis))
     yield
+    retention_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await retention_task
     await redis.aclose()
 
 

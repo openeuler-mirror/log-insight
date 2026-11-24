@@ -56,6 +56,8 @@ _GUARDS: list[tuple[str, str]] = [
     ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS kb_rerank_config JSONB DEFAULT '{}'::jsonb", "teams.kb_rerank_config"),
     # 系统默认团队 (Free): 新增账号自动加入, 配置由平台管理员统一维护
     ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS is_system BOOLEAN NOT NULL DEFAULT FALSE", "teams.is_system"),
+    # 智能诊断治理: 团队级会话保留期与配额 (默认 {} 表示关闭)
+    ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS diagnosis_policy JSONB NOT NULL DEFAULT '{}'::jsonb", "teams.diagnosis_policy"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS selected_kb_ids JSONB DEFAULT '[]'::jsonb", "diagnosis_sessions.selected_kb_ids"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS kb_top_k INTEGER DEFAULT 10", "diagnosis_sessions.kb_top_k"),
     # 诊断会话绑定的本地目录与勾选文件
