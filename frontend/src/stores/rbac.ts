@@ -32,14 +32,27 @@ export const useRbacStore = defineStore('rbac', {
     currentUser(state): CurrentUser | null {
       return state.me
     },
+    /* 全局管理员: 仅内置 admin 账号 (用户名 admin) */
     isPlatformAdmin(state): boolean {
-      return !!state.me && (state.me.roles.includes('admin') || state.me.permissions.includes('*'))
+      return state.me?.username === 'admin'
     },
   },
   actions: {
     async login(username: string, password: string) {
       const data = await post<{ accessToken: string; refreshToken: string }>('/auth/login', {
         username, password,
+      })
+      localStorage.setItem(TOKEN_KEY, data.accessToken)
+      localStorage.setItem(REFRESH_KEY, data.refreshToken)
+      await this.fetchMe()
+    },
+    /** 自助注册: 成功后直接登录 (自动加入 Free 团队) */
+    async register(payload: { username: string; password: string; displayName?: string; email?: string }) {
+      const data = await post<{ accessToken: string; refreshToken: string }>('/auth/register', {
+        username: payload.username,
+        password: payload.password,
+        display_name: payload.displayName ?? '',
+        email: payload.email ?? '',
       })
       localStorage.setItem(TOKEN_KEY, data.accessToken)
       localStorage.setItem(REFRESH_KEY, data.refreshToken)

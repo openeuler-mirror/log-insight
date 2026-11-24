@@ -24,6 +24,14 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class RegisterRequest(BaseModel):
+    """自助注册: 注册成功后自动加入 Free 团队."""
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=6, max_length=64)
+    display_name: str = Field(default="", max_length=64)
+    email: str = Field(default="", max_length=128)
+
+
 class UserInfo(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -127,6 +135,7 @@ class TeamInfo(BaseModel):
     my_role: str | None = None
     member_count: int = 0
     task_count: int = 0
+    is_system: bool = False   # 系统默认团队 (Free): 自动加入, 配置由平台管理员维护
 
 
 class TeamDetail(TeamInfo):

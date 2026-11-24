@@ -181,7 +181,7 @@ function onKeydown(e: KeyboardEvent) {
             <b>选择模型 · {{ providerLabel }}</b>
             <p>从供应商 /models 勾选团队要用的模型，并可为每个模型设置显示名称。</p>
           </div>
-          <button class="x" title="关闭" @click="emit('close')"><Icon name="close" :size="14" /></button>
+          <button class="x" title="关闭" @click="emit('close')"><Icon name="close" :size="15" /></button>
         </div>
 
         <div class="tools">
@@ -279,13 +279,26 @@ function onKeydown(e: KeyboardEvent) {
   color: var(--text-3);
 }
 .x {
-  width: 26px;
-  height: 26px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text-2);
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
   cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.x:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+.x:active {
+  transform: scale(0.94);
 }
 .tools {
   display: flex;

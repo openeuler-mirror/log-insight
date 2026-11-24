@@ -12,8 +12,9 @@ import { teamRoleHasPerm } from '@/rbac/permissions'
 import Icon from '@/components/Icon.vue'
 import ErrorAlert from '@/components/ErrorAlert.vue'
 
-/* embedded: 作为团队详情页的「规则集」Tab, 作用域固定为该团队 */
-const props = defineProps<{ teamId?: number | null; embedded?: boolean }>()
+/* embedded: 作为团队详情页的「规则集」Tab, 作用域固定为该团队
+   readonly: 系统默认团队 (Free) 的规则由平台管理员统一维护, 成员只读 */
+const props = defineProps<{ teamId?: number | null; embedded?: boolean; readonly?: boolean }>()
 
 const rbac = useRbacStore()
 const teamsStore = useTeamsStore()
@@ -66,9 +67,9 @@ const isTeamScope = computed(() => props.teamId != null)
 const fromTeamId = computed(() => (typeof route.query.team === 'string' ? route.query.team : ''))
 const backTo = computed(() => (fromTeamId.value ? `/teams/${fromTeamId.value}?tab=rules` : '/teams'))
 const backLabel = computed(() => (fromTeamId.value ? '返回团队规则集' : '返回团队'))
-/* 当前作用域是否具备团队规则写权限 (rule:manage_team 或平台管理员) */
+/* 当前作用域是否具备团队规则写权限 (rule:manage_team 或平台管理员); 只读模式下一律不可写 */
 const canManageTeam = computed(() => {
-  if (!isTeamScope.value) return false
+  if (props.readonly || !isTeamScope.value) return false
   if (rbac.isPlatformAdmin) return true
   const role = teamsStore.myRoleOf(props.teamId!) ?? ''
   return teamRoleHasPerm(role, 'rule:manage_team')

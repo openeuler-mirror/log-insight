@@ -21,6 +21,8 @@ class Team(Base):
     owner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     # 团队级知识库 Rerank (各库共用); 空=检索时降级融合分
     kb_rerank_config: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # 系统默认团队 (Free): 注册后自动加入, 大模型/规则配置仅平台管理员可改, 不可删除
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

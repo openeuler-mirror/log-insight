@@ -13,6 +13,8 @@ export interface TeamInfo {
   myRole?: string | null
   memberCount: number
   taskCount: number
+  /** 系统默认团队 (Free): 自动加入, 大模型/规则集由平台管理员统一配置 */
+  isSystem?: boolean
 }
 
 export interface MemberInfo {
@@ -127,6 +129,16 @@ export const useTeamsStore = defineStore('teams', {
         const next = useRbacStore().isPlatformAdmin
           ? this.teams[0]
           : this.teams.find((t) => !!this.myRoleOf(t.id))
+        this.setActiveTeam(next?.id ?? null)
+      }
+    },
+    /* 主动退出团队; 无其他团队时后端自动加入 Free, 这里同步刷新我的团队角色 */
+    async leaveTeam(id: string | number) {
+      await post(`/teams/${id}/leave`)
+      delete this.details[String(id)]
+      await Promise.all([this.fetchTeams(), useRbacStore().fetchMe()])
+      if (String(this.activeTeamId) === String(id)) {
+        const next = this.teams.find((t) => t.isSystem) ?? this.teams[0]
         this.setActiveTeam(next?.id ?? null)
       }
     },

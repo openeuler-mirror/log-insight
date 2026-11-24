@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.schemas import RuleCreate, RuleInfo, RuleUpdate
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.deps import ensure_team_perm, get_current_user
+from app.core.deps import ensure_team_configurable, ensure_team_perm, get_current_user
 from app.models.rule import MatchType, Rule, RuleAuditLog
 from app.models.user import User
 
@@ -227,8 +227,12 @@ team_router = APIRouter(prefix="/teams/{team_id}/rules", tags=["rules"])
 
 
 async def _ensure_team_rule_admin(db: AsyncSession, user: User, team_id: int) -> None:
-    """团队规则写操作权限: 团队角色具备 rule:manage_team (平台管理员直通)."""
-    await ensure_team_perm(db, user, team_id, "rule:manage_team")
+    """团队规则写操作权限: 团队角色具备 rule:manage_team (平台管理员直通).
+
+    系统默认团队 (Free) 的规则集由平台管理员统一配置, 团队角色不可修改.
+    """
+    team, _role = await ensure_team_perm(db, user, team_id, "rule:manage_team")
+    ensure_team_configurable(team, user)
 
 
 def _reject_team_script(body: RuleCreate) -> None:

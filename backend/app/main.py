@@ -40,7 +40,7 @@ DEMO_USERS = [
 
 
 async def seed_initial_data() -> None:
-    """初始化 (幂等): 权限/角色 + 默认管理员 admin/admin123 + 演示数据."""
+    """初始化 (幂等): 权限/角色 + 全局管理员 admin/admin + 演示数据."""
     async with AsyncSessionLocal() as db:
         # ---- 权限: 旧 5 个 + 新 17 个原子权限点 ----
         perms = {
@@ -74,9 +74,26 @@ async def seed_initial_data() -> None:
         admin = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()
         if admin is None:
             admin = User(username="admin", email="admin@loginsight.local",
-                         hashed_password=hash_password("admin123"),
+                         hashed_password=hash_password("admin"),
                          display_name="管理员", roles=[admin_role])
             db.add(admin)
+        await db.commit()
+
+    # ---- 系统默认团队 Free (始终创建): 新注册/无团队账号自动加入, 配置由平台管理员维护 ----
+    async with AsyncSessionLocal() as db:
+        admin = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()
+        free = (await db.execute(select(Team).where(Team.is_system.is_(True)))).scalars().first()
+        if free is None and admin is not None:
+            free = Team(name="Free",
+                        desc="系统默认团队：注册后自动加入，大模型与规则集由系统管理员统一配置",
+                        owner_user_id=admin.id, is_system=True)
+            db.add(free)
+            await db.flush()
+        if free is not None and admin is not None:
+            joined = (await db.execute(select(TeamMember).where(
+                TeamMember.team_id == free.id, TeamMember.user_id == admin.id))).scalar_one_or_none()
+            if joined is None:
+                db.add(TeamMember(team_id=free.id, user_id=admin.id, role="team_admin"))
         await db.commit()
 
     if settings.SEED_DEMO_DATA:

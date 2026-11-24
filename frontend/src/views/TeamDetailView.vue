@@ -70,6 +70,15 @@ function can(perm: string): boolean {
 }
 const myRole = computed(() => (team.value ? teamsStore.myRoleOf(team.value.id) : undefined))
 const isApprover = computed(() => !!team.value && teamsStore.isApproverOf(team.value.id))
+/* 系统默认团队 (Free): 信息/大模型/规则集仅其创建者 admin 可改, 其他成员只读 */
+const sysConfigLocked = computed(() =>
+  !!team.value?.isSystem && team.value.ownerUserId !== rbac.currentUserId,
+)
+/* 大模型页签: 有 llm:manage 可看; 系统团队 (Free) 成员也可查看 (只读) */
+const canViewLlm = computed(() => {
+  if (!team.value) return false
+  return can('llm:manage') || (team.value.isSystem && can('llm:use'))
+})
 
 const TAB_KEYS = ['members', 'rules', 'llm', 'usage', 'audit'] as const
 type TabKey = (typeof TAB_KEYS)[number]
@@ -84,6 +93,10 @@ const TAB_PERM: Partial<Record<TabKey, string>> = {
 }
 watch([tab, team], () => {
   if (!team.value) return
+  if (tab.value === 'llm' && !canViewLlm.value) {
+    tab.value = 'members'
+    return
+  }
   const perm = TAB_PERM[tab.value]
   if (perm && !can(perm)) tab.value = 'members'
 })
@@ -137,6 +150,26 @@ async function confirmDelete() {
     deleteErr.value = apiError(e)
   } finally {
     deleting.value = false
+  }
+}
+
+/* ---------- 主动退出团队 ---------- */
+const leaveErr = ref('')
+/* 非系统团队、非创建人的成员可退出; 退出后无团队时后端自动加入 Free */
+const canLeave = computed(() =>
+  !!team.value && !team.value.isSystem
+  && team.value.ownerUserId !== rbac.currentUserId
+  && team.value.members.some((m) => m.userId === rbac.currentUserId),
+)
+async function leaveTeam() {
+  if (!team.value) return
+  if (!window.confirm(`确认退出团队「${team.value.name}」？\n退出后若已无其他团队，将自动加入 Free 团队。`)) return
+  leaveErr.value = ''
+  try {
+    await teamsStore.leaveTeam(team.value.id)
+    rr.push('/teams')
+  } catch (e) {
+    leaveErr.value = apiError(e)
   }
 }
 
@@ -216,8 +249,13 @@ async function revoke(userId: number, name: string) {
       <div class="o-text-3" style="font-size: 13px; line-height: 1.7">{{ team.desc || '该团队暂未填写描述' }}</div>
       <div v-if="gateErr" class="o-badge o-badge--danger" style="margin-top: 10px">{{ gateErr }}</div>
       <div class="o-row" style="gap: 8px; margin-top: 14px">
-        <button v-if="!gateApplied" class="o-btn o-btn--primary" @click="applyFromGate">+ 申请加入</button>
-        <span v-else class="o-badge o-badge--outline">申请中...</span>
+        <template v-if="team.isSystem">
+          <span class="o-badge o-badge--outline">系统默认团队 · 登录后自动加入</span>
+        </template>
+        <template v-else>
+          <button v-if="!gateApplied" class="o-btn o-btn--primary" @click="applyFromGate">+ 申请加入</button>
+          <span v-else class="o-badge o-badge--outline">申请中...</span>
+        </template>
         <button class="o-btn" @click="teamsStore.openTeamBrowser()">浏览其他团队</button>
       </div>
     </div>
@@ -227,15 +265,24 @@ async function revoke(userId: number, name: string) {
       <div class="info">
         <h2>
           {{ team.name }}
+          <span v-if="team.isSystem" class="o-badge o-badge--outline">系统默认</span>
           <span v-if="myRole" class="o-badge o-badge--brand">我 · {{ teamRoleById(myRole)?.name }}</span>
           <span class="o-badge o-badge--outline">{{ team.memberCount }} 成员</span>
         </h2>
         <div class="sub">{{ team.desc }} · 建于 {{ (team.createdAt || '').slice(0, 10) }}</div>
       </div>
       <div class="o-row" style="gap: 8px">
-        <button v-if="can('team:role')" class="o-btn" @click="openEdit">团队设置</button>
-        <button v-if="can('team:delete')" class="o-btn o-btn--danger" @click="openDelete">删除团队</button>
+        <button v-if="can('team:role') && !sysConfigLocked" class="o-btn" @click="openEdit">团队设置</button>
+        <button v-if="canLeave" class="o-btn" @click="leaveTeam">退出团队</button>
+        <button v-if="can('team:delete') && !team.isSystem" class="o-btn o-btn--danger" @click="openDelete">删除团队</button>
       </div>
+    </div>
+
+    <div v-if="leaveErr" class="o-badge o-badge--danger" style="margin-bottom: 12px">{{ leaveErr }}</div>
+
+    <div v-if="team.isSystem" class="sys-tip">
+      <Icon name="alert" :size="14" />
+      <span>系统默认团队：新用户注册后自动加入；团队信息、大模型与规则集由 admin 统一配置，其他成员不可修改。</span>
     </div>
 
     <nav class="o-page-nav">
@@ -245,7 +292,7 @@ async function revoke(userId: number, name: string) {
       <button v-if="can('rule:view')" class="o-page-nav__item" :class="{ active: tab === 'rules' }" @click="tab = 'rules'">
         规则集
       </button>
-      <button v-if="can('llm:manage')" class="o-page-nav__item" :class="{ active: tab === 'llm' }" @click="tab = 'llm'">
+      <button v-if="canViewLlm" class="o-page-nav__item" :class="{ active: tab === 'llm' }" @click="tab = 'llm'">
         大模型
       </button>
       <button v-if="can('llm:usage')" class="o-page-nav__item" :class="{ active: tab === 'usage' }" @click="tab = 'usage'">
@@ -283,7 +330,7 @@ async function revoke(userId: number, name: string) {
           <button class="o-btn o-btn--sm o-btn--text" @click="showRoles = true">权限说明</button>
         </div>
         <div class="o-operate-right">
-          <button v-if="can('team:invite')" class="o-btn o-btn--primary" @click="showInvite = true">+ 邀请成员</button>
+          <button v-if="can('team:invite') && !sysConfigLocked" class="o-btn o-btn--primary" @click="showInvite = true">+ 邀请成员</button>
         </div>
       </div>
 
@@ -309,7 +356,7 @@ async function revoke(userId: number, name: string) {
               <td class="o-mono o-text-3">{{ m.email || '—' }}</td>
               <td>
                 <select
-                  v-if="can('team:role') && m.userId !== team.ownerUserId"
+                  v-if="can('team:role') && !sysConfigLocked && m.userId !== team.ownerUserId"
                   class="o-select role-select"
                   :value="m.role"
                   @change="changeRole(m.userId, ($event.target as HTMLSelectElement).value)"
@@ -322,7 +369,7 @@ async function revoke(userId: number, name: string) {
               </td>
               <td>
                 <button
-                  v-if="can('team:remove') && m.userId !== team.ownerUserId"
+                  v-if="can('team:remove') && !sysConfigLocked && m.userId !== team.ownerUserId"
                   class="o-btn o-btn--sm o-btn--text o-btn--danger"
                   @click="revoke(m.userId, m.name)"
                 >
@@ -338,12 +385,12 @@ async function revoke(userId: number, name: string) {
 
     <!-- ====== 规则集 Tab ====== -->
     <section v-else-if="tab === 'rules'">
-      <RulesView :team-id="team.id" embedded />
+      <RulesView :team-id="team.id" embedded :readonly="sysConfigLocked" />
     </section>
 
     <!-- ====== 大模型 Tab ====== -->
     <section v-else-if="tab === 'llm'">
-      <TeamLlmPanel :team-id="team.id" />
+      <TeamLlmPanel :team-id="team.id" :readonly="sysConfigLocked" />
     </section>
 
     <!-- ====== 用量 Tab ====== -->
@@ -464,6 +511,18 @@ async function revoke(userId: number, name: string) {
   font-size: 13px;
   color: var(--text-2);
   margin-top: 4px;
+}
+.sys-tip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  background: var(--primary-tint);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 8px 12px;
+  margin-bottom: 16px;
 }
 .apply-card {
   margin-bottom: 16px;

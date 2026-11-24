@@ -18,7 +18,8 @@ from app.api.schemas import (InviteRequest, MemberInfo, MemberRoleUpdate, Notice
 from app.core.audit import log_audit
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.deps import (ensure_team_perm, get_current_user, get_redis,
+from app.core.deps import (ensure_free_membership, ensure_team_configurable,
+                           ensure_team_perm, get_current_user, get_redis,
                            load_team_role, require_team_perm)
 from app.models.analyze import ParsedEventRecord
 from app.models.audit import AuditLog
@@ -53,7 +54,8 @@ def _team_info(team: Team, agg: dict, my_role: str | None) -> TeamInfo:
     return TeamInfo(
         id=team.id, name=team.name, desc=team.desc,
         owner_user_id=team.owner_user_id, created_at=team.created_at,
-        my_role=my_role, member_count=agg["members"], task_count=agg["tasks"])
+        my_role=my_role, member_count=agg["members"], task_count=agg["tasks"],
+        is_system=team.is_system)
 
 
 @router.get("", response_model=list[TeamInfo])
@@ -100,7 +102,11 @@ async def team_detail(
     team = (await db.execute(select(Team).where(Team.id == team_id))).scalar_one_or_none()
     if team is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "团队不存在")
-    _, my_role = await load_team_role(db, user, team_id)
+    virtual_role = (await load_team_role(db, user, team_id))[1]
+    # my_role 只反映真实成员身份 (平台管理员直通仅用于权限, 不展示为团队成员)
+    member = (await db.execute(select(TeamMember).where(
+        TeamMember.team_id == team_id, TeamMember.user_id == user.id))).scalar_one_or_none()
+    my_role = member.role if member is not None else None
 
     members = [MemberInfo(
         user_id=u.id, name=u.display_name or u.username, email=u.email,
@@ -111,7 +117,7 @@ async def team_detail(
             .order_by(TeamMember.created_at))).all()]
 
     pending_applies: list[NoticeInfo] = []
-    if my_role == "team_admin":
+    if virtual_role == "team_admin":
         pending_applies = await _notice_infos(db, select(TeamNotice).where(
             TeamNotice.team_id == team_id, TeamNotice.type == "apply",
             TeamNotice.status == "pending"))
@@ -121,6 +127,7 @@ async def team_detail(
         id=team.id, name=team.name, desc=team.desc, owner_user_id=team.owner_user_id,
         created_at=team.created_at, my_role=my_role,
         member_count=agg["members"], task_count=agg["tasks"],
+        is_system=team.is_system,
         members=members, pending_applies=pending_applies)
 
 
@@ -209,8 +216,9 @@ async def update_team(
     trio: Annotated[tuple, Depends(require_team_perm("team:role"))],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    """编辑团队信息 (团队管理员)."""
+    """编辑团队信息 (团队管理员); 系统默认团队仅创建者 admin 可改."""
     user, team, _ = trio
+    ensure_team_configurable(team, user)
     if body.name != team.name:
         if (await db.execute(select(Team).where(Team.name == body.name))).scalar_one_or_none():
             raise HTTPException(status.HTTP_409_CONFLICT, "团队名已存在")
@@ -232,7 +240,12 @@ async def delete_team(
     """删除团队 (团队管理员): 成员/规则/知识库/模型配置按外键级联清理,
     任务及其上传文件、知识库磁盘文件在此显式回收; 诊断会话与用量记录保留但解除团队归属."""
     user, team, _ = trio
+    if team.is_system:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "系统默认团队不可删除")
     team_name = team.name
+    # 删除后原成员若已无任何团队, 需自动回落到系统默认团队 (Free)
+    member_ids = (await db.execute(
+        select(TeamMember.user_id).where(TeamMember.team_id == team_id))).scalars().all()
 
     tasks = (await db.execute(
         select(Task.id, Task.storage_path, Task.status)
@@ -254,6 +267,9 @@ async def delete_team(
                      .values(team_id=None))
     log_audit(db, user, "删除团队", team_name)
     await db.delete(team)
+    await db.flush()  # 触发 team_members 级联删除后再判定成员归属
+    for uid in member_ids:
+        await ensure_free_membership(db, uid)
     await db.commit()
 
     for _, storage_path, _ in tasks:
@@ -299,6 +315,7 @@ async def invite_member(
 ):
     """邀请成员 (团队管理员): 生成 pending 邀请, 待对方在通知中心确认."""
     user, team, _ = trio
+    ensure_team_configurable(team, user)
     if body.role not in VALID_ROLES:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"角色必须是: {sorted(VALID_ROLES)}")
     target = (await db.execute(select(User).where(User.id == body.user_id))).scalar_one_or_none()
@@ -355,6 +372,7 @@ async def update_member_role(
 ):
     """调整成员角色 (团队管理员); 团队创建人不可被调整."""
     user, team, _ = trio
+    ensure_team_configurable(team, user)
     if body.role not in VALID_ROLES:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"角色必须是: {sorted(VALID_ROLES)}")
     member = (await db.execute(select(TeamMember).where(
@@ -372,6 +390,33 @@ async def update_member_role(
     return {"detail": "角色已更新"}
 
 
+@router.post("/{team_id}/leave")
+async def leave_team(
+    team_id: int,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """主动退出团队; 退出后若已无任何团队, 自动加入系统默认团队 (Free)."""
+    team = (await db.execute(select(Team).where(Team.id == team_id))).scalar_one_or_none()
+    if team is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "团队不存在")
+    if team.is_system:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "系统默认团队不可退出")
+    if user.id == team.owner_user_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "团队创建人不可退出，请先删除团队")
+    member = (await db.execute(select(TeamMember).where(
+        TeamMember.team_id == team_id, TeamMember.user_id == user.id))).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "非团队成员")
+    team_name = team.name
+    await db.delete(member)
+    log_audit(db, user, "退出团队", team_name, team_id=team_id)
+    await db.flush()
+    await ensure_free_membership(db, user.id)
+    await db.commit()
+    return {"detail": "已退出团队"}
+
+
 @router.delete("/{team_id}/members/{member_user_id}")
 async def remove_member(
     team_id: int,
@@ -381,6 +426,7 @@ async def remove_member(
 ):
     """移除团队成员 (团队管理员); 团队创建人不可被移除, 也不可移除自己."""
     user, team, _ = trio
+    ensure_team_configurable(team, user)
     member = (await db.execute(select(TeamMember).where(
         TeamMember.team_id == team_id, TeamMember.user_id == member_user_id))).scalar_one_or_none()
     if member is None:
@@ -393,5 +439,7 @@ async def remove_member(
     target = (await db.execute(select(User).where(User.id == member_user_id))).scalar_one()
     log_audit(db, user, "移除团队成员",
               f"{team.name} / {target.display_name or target.username}", team_id=team_id)
+    await db.flush()
+    await ensure_free_membership(db, member_user_id)  # 被移出且无其他团队时回落到 Free
     await db.commit()
     return {"detail": "成员已移除"}

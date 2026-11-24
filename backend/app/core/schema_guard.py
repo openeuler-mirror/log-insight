@@ -53,6 +53,8 @@ _GUARDS: list[tuple[str, str]] = [
     ("CREATE INDEX IF NOT EXISTS ix_diagnosis_sessions_team_id ON diagnosis_sessions (team_id)", "diagnosis_sessions.team_id 索引"),
     # 知识库: 团队 Rerank + 诊断会话勾选
     ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS kb_rerank_config JSONB DEFAULT '{}'::jsonb", "teams.kb_rerank_config"),
+    # 系统默认团队 (Free): 新增账号自动加入, 配置由平台管理员统一维护
+    ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS is_system BOOLEAN NOT NULL DEFAULT FALSE", "teams.is_system"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS selected_kb_ids JSONB DEFAULT '[]'::jsonb", "diagnosis_sessions.selected_kb_ids"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS kb_top_k INTEGER DEFAULT 10", "diagnosis_sessions.kb_top_k"),
     # 诊断会话绑定的本地目录与勾选文件
