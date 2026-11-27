@@ -6,7 +6,7 @@
     agents/<id>/skills/       技能目录
 
 默认智能体 (id=default) 沿用环境变量 AGENT_ACP_CMD 与 AGENT_HARNESS_DIR,
-保证升级后原有诊断行为不变.
+并读取 harness 目录下的 agent.json 作为名称/描述, 保证升级后原有诊断行为不变.
 """
 from __future__ import annotations
 
@@ -22,7 +22,8 @@ from app.core.config import get_settings
 settings = get_settings()
 
 DEFAULT_AGENT_ID = "default"
-DEFAULT_AGENT_NAME = "默认智能体"
+# 展示名: 前端在其后追加「默认」标记, 不再把"默认"塞进名字里
+DEFAULT_AGENT_NAME = "LogInsight 诊断助手"
 
 AGENT_TEMPLATE = """# {name}
 
@@ -78,12 +79,18 @@ def agents_root() -> Path:
 
 
 def _default_profile() -> AgentProfile:
+    """默认智能体: 名称/描述/命令优先取 harness 目录下的 agent.json, 与实际部署保持一致."""
+    directory = Path(settings.AGENT_HARNESS_DIR)
+    meta = _read_meta(directory)
+    name = str(meta.get("name") or DEFAULT_AGENT_NAME).strip()[:64] or DEFAULT_AGENT_NAME
+    description = (str(meta.get("description") or "").strip()[:300]
+                   or "随仓库维护的默认诊断智能体（DeepSeek Harness）")
     return AgentProfile(
         id=DEFAULT_AGENT_ID,
-        name=DEFAULT_AGENT_NAME,
-        description="随仓库维护的默认诊断智能体（harness 目录）",
-        command=settings.AGENT_ACP_CMD,
-        directory=Path(settings.AGENT_HARNESS_DIR),
+        name=name,
+        description=description,
+        command=str(meta.get("command") or "").strip() or settings.AGENT_ACP_CMD,
+        directory=directory,
         builtin=True,
     )
 

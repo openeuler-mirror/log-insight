@@ -28,7 +28,7 @@ const agents = computed(() => props.status?.agents || [])
 const current = computed(
   () => agents.value.find((a) => a.id === props.status?.agentId) || agents.value[0],
 )
-const label = computed(() => current.value?.name || '默认智能体')
+const label = computed(() => current.value?.name || '智能体')
 const canCreate = computed(() => rbac.isPlatformAdmin)
 
 function toggle() {
@@ -82,6 +82,7 @@ async function submit() {
       @click="toggle"
     >
       <span class="agent">{{ label }}</span>
+      <span v-if="current?.builtin" class="tag tag--trigger">默认</span>
       <span class="chev" :class="{ open }"><Icon name="caret-down" :size="12" /></span>
     </button>
 
@@ -102,7 +103,7 @@ async function submit() {
           <span class="row-main">
             <span class="name">
               {{ agent.name }}
-              <span v-if="agent.builtin" class="tag">内置</span>
+              <span v-if="agent.builtin" class="tag">默认</span>
               <span v-else-if="!agent.available" class="tag tag--off">运行时未安装</span>
             </span>
             <span v-if="agent.description" class="desc">{{ agent.description }}</span>
@@ -186,6 +187,13 @@ async function submit() {
   display: inline-flex;
   align-items: center;
   transition: transform 0.15s;
+}
+/* 触发按钮内的「默认」标记: 比列表里的标签更紧凑 */
+.tag--trigger {
+  flex: none;
+  padding: 0 4px;
+  font-size: 9.5px;
+  line-height: 14px;
 }
 .chev.open {
   transform: rotate(180deg);
