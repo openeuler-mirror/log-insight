@@ -571,7 +571,7 @@ function onFsEvent(ev: FsChange) {
     t.name = name
     t.path = ev.path
     fileCache.delete(oldId)
-    fileCache.set(ev.path, t)
+    cachePut(ev.path, t)
   }
   scheduleReload(t.id)
 }
@@ -582,6 +582,25 @@ watch(() => clientWatch.events.value.length, () => clientWatch.drain(onFsEvent))
 const tabs = ref<ReaderTab[]>([])
 const activeTabId = ref('')
 const fileCache = new Map<string, ReaderTab>()
+/* 已关闭 tab 的内容缓存上限: 超过后按 LRU 淘汰, 避免大文件预览导致内存持续增长 */
+const FILE_CACHE_MAX = 8
+function cacheGet(id: string): ReaderTab | undefined {
+  const t = fileCache.get(id)
+  if (t) {
+    fileCache.delete(id)
+    fileCache.set(id, t)  // 刷新为最近使用
+  }
+  return t
+}
+function cachePut(id: string, tab: ReaderTab) {
+  if (fileCache.has(id)) fileCache.delete(id)
+  fileCache.set(id, tab)
+  while (fileCache.size > FILE_CACHE_MAX) {
+    const oldest = fileCache.keys().next().value
+    if (oldest === undefined) break
+    fileCache.delete(oldest)
+  }
+}
 
 function fmtSize(bytes?: number) {
   if (!bytes || bytes < 0) return ''
@@ -594,7 +613,7 @@ function fmtSize(bytes?: number) {
 async function openFile(f: Attach, payload?: FilePayload) {
   /* 中栏若处于折叠窄条状态, 打开文件时自动展开 */
   if (drawerNarrow.value) drawerW.value = drawerRestoreW.value
-  const cached = fileCache.get(f.id)
+  const cached = cacheGet(f.id)
   if (cached) {
     if (!tabs.value.some((t) => t.id === f.id)) tabs.value.push(cached)
     activeTabId.value = f.id
@@ -622,7 +641,7 @@ async function openFile(f: Attach, payload?: FilePayload) {
         lang: p.lang,
       }
     }
-    fileCache.set(f.id, tab)
+    cachePut(f.id, tab)
     tabs.value.push(tab)
     activeTabId.value = tab.id
     traceOpen.value = false
@@ -727,6 +746,9 @@ function attachFromReader(tab: ReaderTab) {
 
 /* ---------------- 会话 ---------------- */
 const sessions = ref<SessionInfo[]>([])
+const sessionsOffset = ref(0)
+const sessionsHasMore = ref(false)
+const sessionsLoadingMore = ref(false)
 const activeSessionId = ref('')
 const messages = ref<ChatMessage[]>([])
 const loadingSession = ref(false)
@@ -885,7 +907,9 @@ async function selectSession(id: string) {
 
 async function refreshSessions() {
   try {
-    sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined)
+    sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined, 0)
+    sessionsOffset.value = sessions.value.length
+    sessionsHasMore.value = sessions.value.length >= 100
     if (!sessions.value.some((s) => s.id === activeSessionId.value)) {
       const next = sessions.value[0]
       if (next) {
@@ -1162,6 +1186,10 @@ function send() {
   }
   const sid = activeSessionId.value
   if (!sid) return
+  if (attached.value.length > 200) {
+    errorText.value = `本次提问最多附加 200 个文件，当前已选 ${attached.value.length} 个，请减少勾选`
+    return
+  }
   const { refs, files } = snapshotContext()
   const run = runOf(sid)
   const model = pickedModel.value ? { ...pickedModel.value } : activeModel.value
@@ -1278,7 +1306,9 @@ async function runTurn(
     }
     // 刷新会话标题与排序 (仍限定当前团队, 否则会把其他团队的会话带出来)
     try {
-      sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined)
+      sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined, 0)
+      sessionsOffset.value = sessions.value.length
+      sessionsHasMore.value = sessions.value.length >= 100
     } catch {
       /* 忽略 */
     }
@@ -1382,7 +1412,7 @@ async function loadTeamScope(teamId: number | null) {
     return
   }
   try {
-    const list = await listSessions(teamId ?? undefined)
+    const list = await listSessions(teamId ?? undefined, 0)
     if (seq !== teamScopeSeq) return
     if (!list.length) {
       /* 该团队还没有会话: 建一个空的, 上下文从零开始 */
@@ -1397,11 +1427,33 @@ async function loadTeamScope(teamId: number | null) {
       return
     }
     sessions.value = list
+    sessionsOffset.value = list.length
+    sessionsHasMore.value = list.length >= 100
     activeSessionId.value = list[0].id
     await loadMessageList(list[0].id)
   } catch (e) {
     if (seq !== teamScopeSeq) return
     errorText.value = apiError(e)
+  }
+}
+
+/* 历史会话分页: 追加加载更早的会话 */
+async function loadMoreSessions() {
+  if (!sessionsHasMore.value || sessionsLoadingMore.value) return
+  sessionsLoadingMore.value = true
+  try {
+    const list = await listSessions(teamsStore.activeTeamId ?? undefined, sessionsOffset.value)
+    if (!list.length) {
+      sessionsHasMore.value = false
+      return
+    }
+    sessions.value = sessions.value.concat(list)
+    sessionsOffset.value += list.length
+    sessionsHasMore.value = list.length >= 100
+  } catch {
+    /* 忽略 */
+  } finally {
+    sessionsLoadingMore.value = false
   }
 }
 
@@ -1466,9 +1518,12 @@ const phaseText = computed(() => {
           v-if="historyOpen"
           :sessions="sessions"
           :active-id="activeSessionId"
+          :has-more="sessionsHasMore"
+          :loading-more="sessionsLoadingMore"
           @select="selectSession($event.id)"
           @changed="refreshSessions"
           @removed="onSessionsRemoved"
+          @load-more="loadMoreSessions"
         />
       </section>
 
@@ -2612,6 +2667,10 @@ const phaseText = computed(() => {
   gap: 6px;
   flex-wrap: wrap;
   margin-bottom: 8px;
+  /* 勾选文件过多时限制高度, 避免输入区把对话区挤没 */
+  max-height: 76px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ctx-label {
   font-size: 12px;

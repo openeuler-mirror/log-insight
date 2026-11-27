@@ -20,6 +20,9 @@ from app.modules.agent.registry import DEFAULT_AGENT_ID, get_agent
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+# 单进程内 dsh 子进程并发上限: 多会话并行对话时避免进程/内存无界增长
+_AGENT_SEMAPHORE = asyncio.Semaphore(settings.AGENT_MAX_CONCURRENCY)
+
 
 class AgentNotReady(RuntimeError):
     """未配置模型密钥或运行时缺失."""
@@ -131,24 +134,60 @@ def workspace_dir(session_id: str, agent_id: str = DEFAULT_AGENT_ID) -> Path:
     return ws
 
 
+# 附件超过该体积后不再回退全量复制, 只尝试软链/硬链接, 避免阻塞事件循环与占满磁盘
+SYNC_MAX_COPY_BYTES = 500 * 1024 * 1024
+
+
+def _mount_one(ws: Path, item: Attachment) -> str | None:
+    """把单个附件挂到工作区 uploads/, 返回相对路径; 失败返回 None (不抛异常)."""
+    if not item.abs_path.exists():
+        return None
+    folder = ws / "uploads" / item.task_id
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / Path(item.name).name
+    target = item.abs_path.resolve()
+    if dest.exists():
+        # 已存在时校验 size+mtime: 源文件更新过则重新挂载, 避免模型读到陈旧副本
+        try:
+            same = (dest.is_file() and dest.stat().st_size == target.stat().st_size
+                    and dest.stat().st_mtime == target.stat().st_mtime)
+        except OSError:
+            same = False
+        if same:
+            return f"uploads/{item.task_id}/{dest.name}"
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    # 挂载优先级: 软链 -> 硬链接(同卷无需特权) -> 复制(仅小文件)
+    try:
+        os.symlink(target, dest)
+        return f"uploads/{item.task_id}/{dest.name}"
+    except OSError:
+        pass
+    try:
+        os.link(target, dest)
+        return f"uploads/{item.task_id}/{dest.name}"
+    except OSError:
+        pass
+    if target.stat().st_size > SYNC_MAX_COPY_BYTES:
+        logger.warning("附件过大且无法链接, 已跳过: %s", target)
+        return None
+    try:
+        shutil.copyfile(target, dest)
+        return f"uploads/{item.task_id}/{dest.name}"
+    except OSError:
+        logger.warning("附件复制失败: %s", target)
+        return None
+
+
 def sync_attachments(ws: Path, items: list[Attachment]) -> list[str]:
-    """把用户选中的日志挂到工作区 uploads/, 返回相对路径列表."""
+    """把用户选中的日志挂到工作区 uploads/, 返回相对路径列表 (供 asyncio.to_thread 调用)."""
     rels: list[str] = []
     for item in items:
-        if not item.abs_path.exists():
-            continue
-        folder = ws / "uploads" / item.task_id
-        folder.mkdir(parents=True, exist_ok=True)
-        dest = folder / Path(item.name).name
-        if not dest.exists():
-            try:
-                os.symlink(item.abs_path.resolve(), dest)
-            except OSError:
-                try:
-                    shutil.copyfile(item.abs_path, dest)
-                except OSError:
-                    continue
-        rels.append(f"uploads/{item.task_id}/{dest.name}")
+        rel = _mount_one(ws, item)
+        if rel:
+            rels.append(rel)
     return rels
 
 
@@ -446,7 +485,8 @@ async def stream_prompt(
         return
 
     ws = workspace_dir(session_id, agent_id)
-    rels = sync_attachments(ws, attachments)
+    # 附件挂载涉及软链/硬链接/复制等磁盘 IO, 放线程池避免阻塞事件循环
+    rels = await asyncio.to_thread(sync_attachments, ws, attachments)
     names = {a.task_id: a.task_name for a in attachments}
     has_kb = (ws / "kb_context.md").is_file()
     prompt = build_prompt(
@@ -474,17 +514,21 @@ async def stream_prompt(
                 return wanted
         return "reject_once"
 
-    conn = AcpConnection(
-        command=command,
-        cwd=ws,
-        env=build_env(ws, api_key=api_key, model=model,
-                      api_base=api_base, protocol=protocol,
-                      permission_mode=settings.AGENT_PERMISSION_MODE,
-                      provider=spec.id, model_name=model_name),
-        on_update=on_update,
-        on_permission=on_permission,
-    )
+    prompt_task: asyncio.Task | None = None
+    conn: AcpConnection | None = None
+    await _AGENT_SEMAPHORE.acquire()
     try:
+        conn = AcpConnection(
+            command=command,
+            cwd=ws,
+            env=build_env(ws, api_key=api_key, model=model,
+                          api_base=api_base, protocol=protocol,
+                          permission_mode=settings.AGENT_PERMISSION_MODE,
+                          provider=spec.id, model_name=model_name),
+            on_update=on_update,
+            on_permission=on_permission,
+            connect_timeout=settings.AGENT_CONNECT_TIMEOUT_SECONDS,
+        )
         await conn.start()
         sid, _options = await _open_session(
             conn, ws, route_of(spec.id, protocol), model, dsh_session_id)
@@ -498,7 +542,7 @@ async def stream_prompt(
         yield {"type": "phase", "phase": "thinking"}
 
         prompt_task = asyncio.create_task(
-            conn.prompt(sid, prompt, timeout=settings.AGENT_TIMEOUT_SECONDS))
+            conn.prompt(sid, prompt, timeout=settings.AGENT_PROMPT_TIMEOUT_SECONDS))
         while True:
             getter = asyncio.create_task(queue.get())
             done, _ = await asyncio.wait(
@@ -536,4 +580,12 @@ async def stream_prompt(
         logger.exception("诊断智能体运行失败")
         yield {"type": "error", "message": _friendly_error(f"智能体运行失败: {exc}")}
     finally:
-        await conn.close()
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            try:
+                await prompt_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if conn is not None:
+            await conn.close()
+        _AGENT_SEMAPHORE.release()

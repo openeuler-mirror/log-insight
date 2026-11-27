@@ -63,6 +63,10 @@ _GUARDS: list[tuple[str, str]] = [
     # 诊断会话绑定的本地目录与勾选文件
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS local_root VARCHAR(512) DEFAULT ''", "diagnosis_sessions.local_root"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS selected_files JSONB DEFAULT '[]'::jsonb", "diagnosis_sessions.selected_files"),
+    # 诊断会话工作区字节数缓存 (配额统计走该字段, 避免每次上传全量遍历目录)
+    ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS workspace_bytes BIGINT DEFAULT 0", "diagnosis_sessions.workspace_bytes"),
+    ("CREATE INDEX IF NOT EXISTS ix_diagnosis_sessions_user_team_updated "
+     "ON diagnosis_sessions (user_id, team_id, updated_at)", "diagnosis_sessions 会话列表复合索引"),
     # 知识库目录导入: 保留原始目录层级
     ("ALTER TABLE kb_documents ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_documents.rel_path"),
     ("ALTER TABLE kb_ingest_items ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_ingest_items.rel_path"),

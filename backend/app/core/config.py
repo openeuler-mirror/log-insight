@@ -64,7 +64,10 @@ class Settings(BaseSettings):
     AGENT_PROTOCOL: str = "messages"               # messages / chat-completions
     AGENT_PERMISSION_MODE: str = "workspace-write" # workspace-write / danger-full-access
     AGENT_AUTO_APPROVE: bool = True                # 自动放行工作区内工具调用
-    AGENT_TIMEOUT_SECONDS: int = 3600              # 单轮诊断超时，含子会话检测
+    AGENT_MAX_CONCURRENCY: int = 4                 # 单进程内并发运行的 dsh 子进程上限
+    AGENT_CONNECT_TIMEOUT_SECONDS: int = 120       # 子进程启动/initialize/开会话超时
+    AGENT_PROMPT_TIMEOUT_SECONDS: int = 900        # 单轮 prompt 超时 (含子会话检测)
+    AGENT_TIMEOUT_SECONDS: int = 3600              # 兼容保留 (旧单轮超时, 已被上述两项细分)
     AGENT_STREAM_MAX_BYTES: int = 4 * 1024 * 1024  # 单文件预览上限
 
     # 指标
@@ -90,7 +93,7 @@ class Settings(BaseSettings):
     FS_TREE_MAX_DEPTH: int = 10         # 一次性嵌套加载的最大深度
     FS_TREE_MAX_NODES: int = 10000     # 一次性嵌套加载的节点总数上限
     FS_LIST_MAX: int = 2000            # 单层列表返回条数上限(懒加载)
-    FS_MAX_TEXT_MB: float = 50          # 文本文件读取上限(MB), 超出只提示不加载
+    FS_MAX_TEXT_MB: float = 20          # 文本文件读取上限(MB), 超出只提示不加载
 
     # 团队知识库 (docs/知识库设计.md)
     KB_ENABLED: bool = True

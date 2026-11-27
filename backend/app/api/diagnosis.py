@@ -106,7 +106,7 @@ class FileRef(BaseModel):
 
 class SendMessage(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
-    files: list[FileRef] = Field(default_factory=list)
+    files: list[FileRef] = Field(default_factory=list, max_length=200)
     model_row_id: int | None = None
     reasoning: str = ""
     agent_id: str = ""
@@ -441,18 +441,30 @@ async def _visible_tasks(db: AsyncSession, user: User) -> list[Task]:
     return list((await db.execute(query)).scalars())
 
 
-def _files_of(task: Task) -> list[tuple[str, Path]]:
+# 单任务展开的最大文件数: 与文件树/附件解析保持一致, 避免超大目录全量枚举
+TASK_FILES_MAX = 200
+
+
+def _files_of(task: Task, limit: int = TASK_FILES_MAX) -> list[tuple[str, Path]]:
+    """按目录遍历收集前 limit 个文件 (目录名/文件名排序, 确定性 + 提前终止).
+
+    旧实现用 sorted(root.rglob("*")) 全量物化再截断, 单任务几十万文件时会
+    长时间阻塞并占用大量内存; 这里改为 os.walk 增量遍历, 凑够 limit 即返回。
+    """
     root = Path(task.storage_path)
     if not root.exists():
         return []
     if root.is_file():
         return [("", root)]
     out: list[tuple[str, Path]] = []
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            out.append((str(p.relative_to(root)), p))
-            if len(out) >= 200:
-                break
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        rel_dir = Path(dirpath).relative_to(root)
+        prefix = "" if str(rel_dir) == "." else str(rel_dir) + os.sep
+        for name in sorted(filenames):
+            out.append((prefix + name, Path(dirpath) / name))
+            if len(out) >= limit:
+                return out
     return out
 
 
@@ -477,7 +489,8 @@ def _local_attachment(ref: FileRef) -> Attachment:
                       abs_path=path, size=path.stat().st_size)
 
 
-async def _attachment(db: AsyncSession, user: User, ref: FileRef) -> Attachment:
+async def _attachment(db: AsyncSession, user: User, ref: FileRef,
+                      file_cache: dict[uuid.UUID, list] | None = None) -> Attachment:
     if ref.task_id is None:
         return _local_attachment(ref)
     task = (await db.execute(select(Task).where(Task.id == ref.task_id))).scalar_one_or_none()
@@ -485,7 +498,13 @@ async def _attachment(db: AsyncSession, user: User, ref: FileRef) -> Attachment:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "日志任务不存在")
     if task.user_id != user.id and not is_platform_admin(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该任务日志")
-    files = _files_of(task)
+    # 同一轮消息里引用同一任务的多个文件时, 只展开一次目录 (在 to_thread 中避免阻塞事件循环)
+    if file_cache is not None and task.id in file_cache:
+        files = file_cache[task.id]
+    else:
+        files = await asyncio.to_thread(_files_of, task)
+        if file_cache is not None:
+            file_cache[task.id] = files
     if not files:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "日志文件已不存在")
     rel, path = files[0]
@@ -542,6 +561,7 @@ async def upload_client_files(
     total = 0
     saved = 0
     skipped = 0
+    added = 0
     created: list[Path] = []
     try:
         for file, raw in zip(files, paths):
@@ -584,6 +604,7 @@ async def upload_client_files(
             if not existed:
                 created.append(dest)
             saved += 1
+            added += size
     except Exception:
         # 本批次失败只回滚本次新建的文件; 已覆盖的历史副本保持原样(写入是原子的)
         for p in created:
@@ -595,6 +616,10 @@ async def upload_client_files(
 
     root = base / name if name else base
     root.mkdir(parents=True, exist_ok=True)
+    # 增量维护会话工作区字节数 (配额统计依赖该字段), 覆盖旧文件时按新大小近似
+    if added:
+        s.workspace_bytes = (s.workspace_bytes or 0) + added
+        await db.commit()
     return {"root": str(root), "workspace": str(base), "files": saved,
             "skipped": skipped, "size": total}
 
@@ -832,13 +857,15 @@ async def update_config(body: AgentSelectionIn,
 async def list_sessions(db: Annotated[AsyncSession, Depends(get_db)],
                         user: Annotated[User, Depends(get_current_user)],
                         team_id: int | None = None,
-                        limit: int = Query(100, ge=1, le=200)):
-    """历史会话: 仅当前用户自己的会话, 按更新时间倒序."""
+                        limit: int = Query(100, ge=1, le=200),
+                        offset: int = Query(0, ge=0)):
+    """历史会话: 仅当前用户自己的会话, 按更新时间倒序, 支持 offset 分页."""
     query = select(DiagnosisSession).where(DiagnosisSession.user_id == user.id)
     if team_id is not None:
         query = query.where(DiagnosisSession.team_id == team_id)
     rows = list((await db.execute(
-        query.order_by(DiagnosisSession.updated_at.desc()).limit(limit))).scalars().all())
+        query.order_by(DiagnosisSession.updated_at.desc())
+        .offset(offset).limit(limit))).scalars().all())
     if not rows:
         return []
 
@@ -892,7 +919,8 @@ async def patch_session(session_id: uuid.UUID, body: SessionPatch,
     if body.local_root is not None:
         s.local_root = body.local_root.strip()
     if body.selected_files is not None:
-        if len(body.selected_files) > 200:
+        # 上限与前端单次导入上限(2000)对齐: 以前限 200 会让"全选整个目录"直接 400
+        if len(body.selected_files) > 2000:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "勾选文件过多")
         # 只保留文件栏需要的字段, 防止客户端塞入任意结构; 单字段限长与 local_root 一致
         keys = ("id", "name", "path", "size")
@@ -977,9 +1005,11 @@ async def list_messages(session_id: uuid.UUID,
                         db: Annotated[AsyncSession, Depends(get_db)],
                         user: Annotated[User, Depends(get_current_user)]):
     await _load_session(db, user, session_id)
+    # 取最新 500 条 (而非最早 500 条): 会话聊久了也不至于看不到新消息
     rows = (await db.execute(
         select(DiagnosisMessage).where(DiagnosisMessage.session_id == session_id)
-        .order_by(DiagnosisMessage.id.asc()).limit(500))).scalars().all()
+        .order_by(DiagnosisMessage.id.desc()).limit(500))).scalars().all()
+    rows = list(reversed(rows))
     await _pin_existing_report(db, session_id, list(rows))
     return [_message_info(m) for m in rows]
 
@@ -1010,7 +1040,8 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
     if not text:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "问题不能为空")
 
-    attachments = [await _attachment(db, user, ref) for ref in body.files]
+    file_cache: dict[uuid.UUID, list] = {}
+    attachments = [await _attachment(db, user, ref, file_cache) for ref in body.files]
 
     team_id = sess.team_id
     model_row_id = body.model_row_id
@@ -1408,9 +1439,10 @@ async def tool_trace(session_id: uuid.UUID,
 async def file_tree(db: Annotated[AsyncSession, Depends(get_db)],
                     user: Annotated[User, Depends(get_current_user)]):
     tasks = await _visible_tasks(db, user)
+    # 每个任务的目录展开放线程池并发执行, 避免上百个任务串行同步扫描阻塞事件循环
+    scanned = await asyncio.gather(*(asyncio.to_thread(_files_of, task) for task in tasks))
     nodes = []
-    for task in tasks:
-        files = _files_of(task)
+    for task, files in zip(tasks, scanned):
         if not files:
             continue
         children = [{

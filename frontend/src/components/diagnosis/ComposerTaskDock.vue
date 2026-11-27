@@ -180,6 +180,10 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* 排队消息/工具过多时内部滚动, 不把输入区与对话区顶掉 */
+  max-height: 168px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .queue-sec {
   display: flex;

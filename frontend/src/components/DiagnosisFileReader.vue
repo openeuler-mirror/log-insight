@@ -28,8 +28,48 @@ const emit = defineEmits<{
 }>()
 
 const active = computed<ReaderTab | null>(() => props.tabs.find((t) => t.id === props.activeId) ?? null)
-const lines = computed(() => (active.value ? active.value.content.split('\n') : []))
-const lineNo = computed(() => lines.value.map((_, i) => i + 1).join('\n'))
+/* 大文件不整篇渲染: 源码视图先显示前 N 行, 可继续分批加载;
+   行数统计与截取都走下标扫描, 避免 split('\n') 为大日志生成几十万个字符串对象 */
+const CODE_WINDOW = 2000
+const codeLimit = ref(CODE_WINDOW)
+
+const contentText = computed(() => active.value?.content ?? '')
+
+function countLines(text: string): number {
+  if (!text) return 0
+  let n = 1
+  for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) n++
+  return n
+}
+
+/* 取前 count 行(与 split('\n').slice(0, count).join('\n') 等价) */
+function headLines(text: string, count: number): string {
+  let idx = -1
+  for (let i = 0; i < count; i++) {
+    const next = text.indexOf('\n', idx + 1)
+    if (next < 0) return text
+    idx = next
+  }
+  return text.slice(0, idx)
+}
+
+const totalLines = computed(() => countLines(contentText.value))
+const codeText = computed(() => headLines(contentText.value, codeLimit.value))
+const codeLineNo = computed(() => {
+  let out = ''
+  const end = Math.min(totalLines.value, codeLimit.value)
+  for (let i = 1; i <= end; i++) out += i + '\n'
+  return out
+})
+const hasMoreLines = computed(() => totalLines.value > codeLimit.value)
+const remainingLines = computed(() => Math.max(0, totalLines.value - codeLimit.value))
+function loadMore() {
+  codeLimit.value += CODE_WINDOW
+}
+/* 切换标签或内容重新加载时重置分窗 */
+watch([() => props.activeId, () => contentText.value.length], () => {
+  codeLimit.value = CODE_WINDOW
+})
 
 /* 编辑态按标签 id 保存草稿: 取消/关闭标签即丢弃 */
 const editing = ref<Record<string, boolean>>({})
@@ -67,7 +107,7 @@ const lineCount = computed(() => {
   const t = active.value
   if (!t) return 0
   const text = editing.value[t.id] ? drafts.value[t.id] ?? '' : t.content
-  return text.split('\n').length
+  return countLines(text)
 })
 
 /* 底栏状态: 富文本视图显示模式名, 源码/编辑视图显示行数 */
@@ -274,13 +314,22 @@ const copyPath = async () => {
       </div>
 
       <div v-else class="rd-code">
-        <pre class="rd-ln">{{ lineNo }}</pre>
-        <pre class="rd-pre"><code>{{ active.content }}</code></pre>
+        <pre class="rd-ln">{{ codeLineNo }}</pre>
+        <pre class="rd-pre"><code>{{ codeText }}</code></pre>
       </div>
     </div>
 
+    <button
+      v-if="active && !isEditing(active) && docKind(active) === null && hasMoreLines"
+      class="rd-more"
+      @click="loadMore"
+    >还有 {{ remainingLines.toLocaleString() }} 行未显示 · 加载更多</button>
+
     <div v-if="active" class="rd-foot o-mono o-text-3">
       <span>{{ footLabel }}</span>
+      <span v-if="hasMoreLines && !isEditing(active) && docKind(active) === null" class="rd-remain">
+        仅显示前 {{ Math.min(codeLimit, totalLines).toLocaleString() }} 行
+      </span>
       <span v-if="active.lang">{{ active.lang }}</span>
       <span class="rd-grow"></span>
       <span v-if="isEditing(active)">编辑中 · 保存将写回本机</span>
@@ -292,6 +341,7 @@ const copyPath = async () => {
 
 <style scoped>
 .rd {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -492,6 +542,29 @@ const copyPath = async () => {
   padding: 10px 14px;
   white-space: pre;
   color: var(--text-1);
+}
+/* 悬浮在正文右下角: 不必滚到文末才能继续加载 */
+.rd-more {
+  position: absolute;
+  right: 16px;
+  bottom: 44px;
+  z-index: 2;
+  padding: 6px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.rd-more:hover {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+.rd-remain {
+  color: var(--primary);
 }
 .rd-foot {
   display: flex;

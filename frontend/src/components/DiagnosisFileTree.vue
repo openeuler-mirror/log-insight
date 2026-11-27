@@ -8,7 +8,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import FoldChevron from '@/components/diagnosis/FoldChevron.vue'
 import Icon from '@/components/Icon.vue'
-import { deleteEntry, fetchFile, fetchList, fetchTree, rawUrl, type FsChange, type FsEntry } from '@/api/fs'
+import { deleteEntry, fetchDescendants, fetchFile, fetchList, fetchTree, rawUrl, type FsChange, type FsEntry } from '@/api/fs'
 import { apiError } from '@/api/http'
 import { uploadClientDir, type FileNode } from '@/api/diagnosis'
 import type { Attach, FilePayload } from '@/components/diagnosis/diagnosisFiles'
@@ -428,22 +428,18 @@ async function onRowClick(row: TreeRow) {
 }
 
 /* ---------------- 多选(选中目录等价于选中其下全部文件, 含子目录) ---------------- */
+/* 勾选用 Set 判断, 避免 selectedIds.includes 造成 O(行数 × 已选数) 的二次复杂度 */
+const selectedSet = computed(() => new Set(selectedIds.value))
 const isEmptyDir = (row: TreeRow) => row.kind === 'dir' && row.fileIds.length === 0
 const isChecked = (row: TreeRow) =>
   isEmptyDir(row)
     ? !!emptyDirTicked.value[row.id]
-    : row.fileIds.length > 0 && row.fileIds.every((id) => selectedIds.value.includes(id))
+    : row.fileIds.length > 0 && row.fileIds.every((id) => selectedSet.value.has(id))
 const isIndeterminate = (row: TreeRow) => {
-  const c = row.fileIds.filter((id) => selectedIds.value.includes(id)).length
+  if (isEmptyDir(row)) return false
+  let c = 0
+  for (const id of row.fileIds) if (selectedSet.value.has(id)) c++
   return c > 0 && c < row.fileIds.length
-}
-/* 目录因超出加载阈值/深度而未带 children 时, 先递归拉取整棵子树 */
-async function loadSubtree(n: FsEntry) {
-  if (n.kind !== 'dir') return
-  if (!Array.isArray(n.children)) await loadChildren(n)
-  for (const c of n.children ?? []) {
-    if (c.kind === 'dir' && !Array.isArray(c.children)) await loadSubtree(c)
-  }
 }
 /* 父目录勾选/取消时, 其下空目录的标记同步跟随 */
 function tickDescendantDirs(path: string, on: boolean) {
@@ -460,11 +456,19 @@ function tickDescendantDirs(path: string, on: boolean) {
 }
 async function toggleSelect(row: TreeRow) {
   let ids = row.fileIds
-  if (row.kind === 'dir') {
+  if (row.kind === 'dir' && props.source === 'local') {
     const n = nodeAt(row.path)
     if (n) {
-      if (props.source === 'local') await loadSubtree(n)
-      ids = fsIdsOf(n)
+      /* 目录整选: 后端一次性递归取全, 不再逐层 BFS 加载。
+         否则目录数一多(懒加载只含已加载节点), fsIdsOf 会漏掉深层未展开的文件。 */
+      try {
+        const r = await fetchDescendants(n.path)
+        ids = r.files
+        if (r.truncated) showNotice(`目录文件过多，仅勾选前 ${r.files.length} 个`)
+      } catch (e) {
+        localError.value = apiError(e)
+        return
+      }
     }
   }
   if (!ids.length) {
@@ -475,9 +479,11 @@ async function toggleSelect(row: TreeRow) {
     tickDescendantDirs(row.path, on)
     return
   }
-  const all = ids.every((id) => selectedIds.value.includes(id))
+  const sel = selectedSet.value
+  const all = ids.every((id) => sel.has(id))
+  const idSet = new Set(ids)
   selectedIds.value = all
-    ? selectedIds.value.filter((id) => !ids.includes(id))
+    ? selectedIds.value.filter((id) => !idSet.has(id))
     : Array.from(new Set([...selectedIds.value, ...ids]))
   /* 非空目录: 其下空目录的勾选态跟随目录本身 */
   if (row.kind === 'dir') tickDescendantDirs(row.path, !all)
@@ -565,28 +571,35 @@ async function uploadLocal(
   let workspace = ''
   let importedRoot = ''
   try {
-    let batch: Array<{ file: File; path: string }> = []
-    let batchBytes = 0
-    const flush = async () => {
-      if (!batch.length) return
-      importText.value = `正在导入 ${done}/${items.length}`
-      const res = await uploadClientDir(props.sessionId, batch, { rootName })
-      workspace = res.workspace || res.root
-      importedRoot = res.root
-      skipped += res.skipped ?? 0
-      done += batch.length
-      batch = []
-      batchBytes = 0
-      importText.value = `正在导入 ${done}/${items.length}`
-    }
+    /* 先按 50 个/64MB 切成批次, 再 3 路并发上传:
+       900 个文件串行需数十秒, 并发后耗时约降为 1/3 */
+    const batches: Array<Array<{ file: File; path: string }>> = []
+    let cur: Array<{ file: File; path: string }> = []
+    let curBytes = 0
     for (const it of items) {
-      if (batch.length >= UPLOAD_BATCH_FILES || batchBytes + it.file.size > UPLOAD_BATCH_BYTES) {
-        await flush()
+      if (cur.length >= UPLOAD_BATCH_FILES || curBytes + it.file.size > UPLOAD_BATCH_BYTES) {
+        if (cur.length) batches.push(cur)
+        cur = []
+        curBytes = 0
       }
-      batch.push(it)
-      batchBytes += it.file.size
+      cur.push(it)
+      curBytes += it.file.size
     }
-    await flush()
+    if (cur.length) batches.push(cur)
+
+    let cursor = 0
+    const workers = Array.from({ length: Math.min(3, batches.length) }, async () => {
+      while (cursor < batches.length) {
+        const b = batches[cursor++]
+        const res = await uploadClientDir(props.sessionId, b, { rootName })
+        workspace = res.workspace || res.root
+        importedRoot = res.root
+        skipped += res.skipped ?? 0
+        done += b.length
+        importText.value = `正在导入 ${done}/${items.length}`
+      }
+    })
+    await Promise.all(workers)
     if (!workspace) return
     /* 上传成功后才登记句柄: 路径与树一致, 编辑保存时可直接写回本机原文件;
        同时记下导入时的文件指纹, 之后轮询发现其他进程改动即可增量同步 */

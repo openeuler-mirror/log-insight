@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -36,6 +36,11 @@ from app.models.user import User
 
 router = APIRouter(prefix="/fs", tags=["fs"])
 settings = get_settings()
+
+# 每用户并发 watch 上限: 防止多标签页/多会话各自开递归 Observer 耗尽系统资源
+WATCH_MAX_PER_USER = 3
+_watch_counts: dict[int, int] = {}
+_watch_lock = threading.Lock()
 
 _IMG_EXT = re.compile(r"\.(png|jpe?g|gif|svg|webp|bmp|ico)$", re.I)
 _EXT_LANG: list[tuple[re.Pattern[str], str]] = [
@@ -225,6 +230,36 @@ def list_dir(target: Annotated[Path, Depends(_resolve_readable)]):
     return {"path": str(target), "entries": entries[:limit], "truncated": len(entries) > limit}
 
 
+@router.get("/descendants")
+def list_descendants(
+    target: Annotated[Path, Depends(_resolve_readable)],
+    limit: int = Query(5000, ge=1, le=20000),
+):
+    """递归枚举目录下所有文件路径(勾选整个目录时一次性取全).
+
+    替代前端逐层 BFS 调用 /fs/list: 既避免请求数量随目录层级线性增长,
+    也消除前端「目录数上限」导致的深层文件被漏选。
+    """
+    if not target.is_dir():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "目录不存在或不可访问")
+    files: list[str] = []
+    truncated = False
+    # followlinks=False: 不递归进入符号链接目录, 与 _read_dir 的 follow_symlinks=False 对齐
+    for root, dirnames, filenames in os.walk(target, followlinks=False):
+        dirnames[:] = sorted(
+            (d for d in dirnames if not (Path(root) / d).is_symlink()),
+            key=str.lower,
+        )
+        for name in sorted(filenames, key=str.lower):
+            if len(files) >= limit:
+                truncated = True
+                break
+            files.append(str(Path(root) / name))
+        if truncated:
+            break
+    return {"path": str(target), "files": files, "truncated": truncated}
+
+
 @router.get("/tree")
 def read_tree(
     target: Annotated[Path, Depends(_resolve_readable)],
@@ -367,6 +402,14 @@ class _WatchHandler(FileSystemEventHandler):
         self._debounce = debounce
         self._recent: dict[tuple, float] = {}
         self._lock = threading.Lock()
+        # 队列满时置位: 消费端据此发一次全量刷新, 而非静默丢事件
+        self.coalesced = False
+
+    def _enqueue(self, payload: dict) -> None:
+        try:
+            self._queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            self.coalesced = True
 
     def _emit(self, op: str, path: str, is_dir: bool, src: str | None = None) -> None:
         key = (op, path, is_dir)
@@ -384,7 +427,7 @@ class _WatchHandler(FileSystemEventHandler):
         if src is not None:
             payload["src"] = src
             payload["src_dir"] = str(Path(src).parent)
-        self._loop.call_soon_threadsafe(self._queue.put_nowait, payload)
+        self._loop.call_soon_threadsafe(self._enqueue, payload)
 
     def on_created(self, event: FileSystemEvent) -> None:
         self._emit("created", str(event.src_path), event.is_directory)
@@ -402,21 +445,34 @@ class _WatchHandler(FileSystemEventHandler):
 @router.get("/watch")
 async def watch_dir(
     request: Request,
+    user: Annotated[User, Depends(get_current_user_or_query)],
     root: Annotated[Path, Depends(_resolve_readable_query)],
 ):
-    """SSE: 递归监听目录变化, 事件形如 {op, path, kind, dir} (+ src/src_dir for moved)."""
+    """SSE: 递归监听目录变化, 事件形如 {op, path, kind, dir} (+ src/src_dir for moved).
+
+    盘符根/根目录降级为非递归, 避免对整个磁盘递归建 Observer; 每用户并发监听数受限。
+    """
     if not root.is_dir():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "目录不存在或不可访问")
 
+    uid = user.id
+    with _watch_lock:
+        if _watch_counts.get(uid, 0) >= WATCH_MAX_PER_USER:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "同时监听的目录过多")
+        _watch_counts[uid] = _watch_counts.get(uid, 0) + 1
+
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
+    handler = _WatchHandler(loop, queue)
+    recursive = not (root.parent == root)  # 根目录无法继续向上, 降级为非递归
     observer = Observer()
-    observer.schedule(_WatchHandler(loop, queue), str(root), recursive=True)
+    observer.schedule(handler, str(root), recursive=recursive)
     observer.start()
 
     async def event_generator():
         try:
-            yield {"event": "ready", "data": json.dumps({"root": str(root)}, ensure_ascii=False)}
+            yield {"event": "ready", "data": json.dumps(
+                {"root": str(root), "recursive": recursive}, ensure_ascii=False)}
             while True:
                 if await request.is_disconnected():
                     break
@@ -426,8 +482,17 @@ async def watch_dir(
                     yield {"event": "ping", "data": ""}  # 保活
                     continue
                 yield {"event": "change", "data": json.dumps(payload, ensure_ascii=False)}
+                if handler.coalesced:
+                    # 事件积压被队列丢弃过: 发一次合并刷新, 让前端重拉整棵树
+                    handler.coalesced = False
+                    yield {"event": "refresh", "data": json.dumps(
+                        {"root": str(root)}, ensure_ascii=False)}
         finally:
             observer.stop()
             await asyncio.to_thread(observer.join, 2.0)
+            with _watch_lock:
+                _watch_counts[uid] = _watch_counts.get(uid, 0) - 1
+                if _watch_counts[uid] <= 0:
+                    _watch_counts.pop(uid, None)
 
     return EventSourceResponse(event_generator())

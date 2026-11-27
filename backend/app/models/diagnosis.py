@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -31,9 +31,15 @@ class DiagnosisSession(Base):
     local_root: Mapped[str] = mapped_column(String(512), default="")
     # 会话勾选的文件 (文件栏), 切回会话时恢复
     selected_files: Mapped[list] = mapped_column(JSONB, default=list)
+    # 会话工作区缓存字节数: 配额统计走该字段, 避免每次上传全量遍历所有会话目录
+    workspace_bytes: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), index=True)
+
+    __table_args__ = (
+        Index("ix_diagnosis_sessions_user_team_updated", "user_id", "team_id", "updated_at"),
+    )
 
 
 class DiagnosisUserConfig(Base):
