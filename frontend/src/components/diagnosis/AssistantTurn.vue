@@ -6,10 +6,19 @@ import FoldSection from './FoldSection.vue'
 import type { ChatMessage, KbBlock, ToolBlock } from '@/api/diagnosis'
 import Icon from '@/components/Icon.vue'
 import MarkdownView from '@/components/MarkdownView.vue'
+import { linkifyFiles, type FileLinkTarget } from './fileLinks'
 import { toolLabel } from './toolLabel'
 
-const props = defineProps<{ message: ChatMessage; running?: boolean }>()
-const emit = defineEmits<{ openTool: [tool: ToolBlock] }>()
+const props = defineProps<{
+  message: ChatMessage
+  running?: boolean
+  /* 左侧文件树里的全部文件: 回复中引用到时渲染成可点击链接 */
+  fileTargets?: FileLinkTarget[]
+}>()
+const emit = defineEmits<{
+  openTool: [tool: ToolBlock]
+  openFile: [target: FileLinkTarget]
+}>()
 
 function toolCaption(tool: ToolBlock) {
   const base = toolLabel(tool.name || tool.title)
@@ -30,6 +39,12 @@ const text = computed(() =>
     .map((b) => b.text)
     .join('\n\n'),
 )
+/* 正文里能对应到左侧真实文件的路径 → 可点击链接; 点开由外层打开对应日志 */
+const linked = computed(() => linkifyFiles(text.value, props.fileTargets ?? []))
+function onDiagLink(index: string) {
+  const target = linked.value.targets[Number(index)]
+  if (target) emit('openFile', target)
+}
 const thoughts = computed(() =>
   props.message.blocks
     .filter((b): b is { kind: 'thought'; text: string } => b.kind === 'thought')
@@ -100,7 +115,7 @@ const fmt = (n: number) => n.toLocaleString('en-US')
       </div>
     </div>
 
-    <MarkdownView v-if="text" class="text" :text="text" />
+    <MarkdownView v-if="text" class="text" :text="linked.text" @diag-link="onDiagLink" />
     <div v-else-if="running && !processCount" class="typing">正在思考…</div>
 
     <div v-if="kbBlock && (kbBlock.citations?.length || kbBlock.note)" class="kb">

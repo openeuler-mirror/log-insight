@@ -20,7 +20,12 @@ import { useRbacStore } from '@/stores/rbac'
 import type { Attach, FilePayload, ReaderTab } from '@/components/diagnosis/diagnosisFiles'
 import { hasLocalHandles, localHandleCount, pollLocalChanges, refreshLocalStamp } from '@/components/diagnosis/localHandles'
 import { apiError } from '@/api/http'
-import { fetchFile as fetchFsFile, rawUrl, watchUrl, type FsChange } from '@/api/fs'
+import { fetchFile as fetchFsFile, fetchDescendants, rawUrl, watchUrl, type FsChange } from '@/api/fs'
+import {
+  collectLocalFiles,
+  collectLogFiles,
+  type FileLinkTarget,
+} from '@/components/diagnosis/fileLinks'
 import {
   agentStatus,
   createSession,
@@ -385,6 +390,55 @@ function isUnder(path: string, root: string) {
 function pickClientRoot(path: string) {
   /* 句柄按完整工作区路径做键, 切换/新导入不会误匹配, 无需在此丢弃旧句柄 */
   clientWatch.bind(path)
+}
+
+/* ---------------- 回复内的文件引用 → 点击打开 ---------------- */
+/* 团队日志: 直接来自文件树; 本机导入: 树是懒加载的, 单独取一次全量路径
+   (否则回复里引用到深层文件时无法解析) */
+const logFileTargets = computed(() => collectLogFiles(fileNodes.value))
+const localFileTargets = ref<FileLinkTarget[]>([])
+let localTargetsRoot = ''
+
+async function loadLocalFileTargets(root: string) {
+  if (!root) {
+    localTargetsRoot = ''
+    localFileTargets.value = []
+    return
+  }
+  if (root === localTargetsRoot) return
+  localTargetsRoot = root
+  try {
+    const r = await fetchDescendants(root, 5000)
+    if (localTargetsRoot !== root) return  // 期间已切换工作区
+    localFileTargets.value = collectLocalFiles(r.files)
+  } catch {
+    localFileTargets.value = []
+    localTargetsRoot = ''
+  }
+}
+
+watch(() => clientWatch.root.value, (root) => void loadLocalFileTargets(root), {
+  immediate: true,
+})
+
+const fileLinkTargets = computed(() => [...logFileTargets.value, ...localFileTargets.value])
+
+/* 打开回复中引用的文件: 本机文件按路径从磁盘读, 团队日志走原有接口 */
+async function openFileRef(target: FileLinkTarget) {
+  if (target.source !== 'local') {
+    await openFile({ id: target.id, name: target.name, path: target.path })
+    return
+  }
+  try {
+    const r = await fetchFsFile(target.path)
+    const content = r.kind === 'image' ? rawUrl(target.path) : (r.content ?? '')
+    await openFile(
+      { id: target.path, name: target.name, path: target.path, size: fmtSize(r.size) },
+      { kind: r.kind, content, lang: r.lang },
+    )
+  } catch (e) {
+    errorText.value = apiError(e)
+  }
 }
 
 /* 资源管理器导入: 选择本机文件 / 文件夹(由文件树负责上传与句柄登记) */
@@ -1758,18 +1812,25 @@ const phaseText = computed(() => {
                   class="pill pill--run msg-live"
                   >生成中</span>
 
-                <div v-if="fileBlocks(m).length" class="msg-files">
-                  <span v-for="(b, i) in fileBlocks(m)" :key="i" class="msg-file o-mono">
-                    <Icon name="file" :size="12" />
-                    {{ b.name }}
-                  </span>
+                <div v-if="fileBlocks(m).length" class="msg-files-wrap">
+                  <div v-if="fileBlocks(m).length > 12" class="msg-files-count">
+                    引用 {{ fileBlocks(m).length }} 个文件
+                  </div>
+                  <div class="msg-files">
+                    <span v-for="(b, i) in fileBlocks(m)" :key="i" class="msg-file o-mono">
+                      <Icon name="file" :size="12" />
+                      {{ b.name }}
+                    </span>
+                  </div>
                 </div>
 
                 <AssistantTurn
                   v-if="m.role === 'assistant'"
                   :message="m"
                   :running="running && m.id === 'live'"
+                  :file-targets="fileLinkTargets"
                   @open-tool="openToolTrace"
+                  @open-file="openFileRef"
                 />
                 <div v-if="m.role === 'assistant' && artifactBlocks(m).length" class="artifacts">
                   <div v-for="item in artifactBlocks(m)" :key="item.path" class="artifact">
@@ -2374,11 +2435,23 @@ const phaseText = computed(() => {
 .msg-live {
   margin-bottom: 6px;
 }
+.msg-files-wrap {
+  margin-bottom: 6px;
+}
+.msg-files-count {
+  font-size: 11px;
+  color: var(--text-4);
+  margin-bottom: 4px;
+}
 .msg-files {
   display: flex;
   flex-wrap: wrap;
+  align-content: flex-start;
   gap: 6px;
-  margin-bottom: 6px;
+  /* 引用文件很多时限制高度并在气泡内滚动, 避免一条消息占满整屏 */
+  max-height: 96px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 .msg-file {
   display: inline-flex;
