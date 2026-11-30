@@ -288,6 +288,8 @@ function scheduleSaveFiles() {
 
 /* 会话局部更新: PATCH 后把返回值合并回 sessions 列表 */
 async function patchAndMergeSession(sid: string, payload: Parameters<typeof patchSession>[1]) {
+  /* 会话已删除: 丢弃延迟(去抖)触发的写入, 避免报「诊断会话不存在」 */
+  if (removedIds.has(sid)) return undefined
   try {
     const updated = await patchSession(sid, payload)
     const idx = sessions.value.findIndex((s) => s.id === sid)
@@ -962,6 +964,8 @@ async function jumpBottom() {
 }
 
 async function loadMessageList(id: string) {
+  /* 已删除的会话不再拉取, 否则会得到「诊断会话不存在」 */
+  if (removedIds.has(id)) return
   /* 看过的会话直接用缓存渲染, 不再显示「正在加载会话」占位, 再静默拉一次最新 */
   const cached = messageCache.get(id)
   if (cached) {
@@ -1008,20 +1012,24 @@ async function selectSession(id: string) {
   await loadMessageList(id)
 }
 
+/* 已删除的会话: 列表刷新时不再「补回」, 也不再对其发请求 */
+const removedIds = new Set<string>()
+
 /* 重新拉取会话列表: 保留当前正在查看、但服务端快照里暂时还没有的会话.
    后台轮次完成时的快照可能与「并发新建会话」交错, 若直接覆盖会把刚建好的会话从
-   侧栏顶掉(表现为会话突然消失); 这里把当前会话补回, 保证它始终留在列表里 */
+   侧栏顶掉(表现为会话突然消失); 这里把当前会话补回, 保证它始终留在列表里。
+   但已删除的会话必须排除, 否则删掉后又会被补回, 继续点击就报「诊断会话不存在」 */
 async function reloadSessionList() {
   const fresh = await listSessions(teamsStore.activeTeamId ?? undefined, 0)
   const active = activeSessionId.value
   const cur = sessions.value.find((s) => s.id === active)
-  if (active && cur && !fresh.some((s) => s.id === active)) {
+  if (active && cur && !removedIds.has(active) && !fresh.some((s) => s.id === active)) {
     fresh.unshift(cur)
   }
-  sessions.value = fresh
-  sessionsOffset.value = fresh.length
-  sessionsHasMore.value = fresh.length >= 100
-  return fresh
+  sessions.value = fresh.filter((s) => !removedIds.has(s.id))
+  sessionsOffset.value = sessions.value.length
+  sessionsHasMore.value = sessions.value.length >= 100
+  return sessions.value
 }
 
 async function refreshSessions() {
@@ -1461,15 +1469,30 @@ function stop() {
 }
 
 /* 删除会话时终止其运行中的轮次: 复用停止链路 (连接断开 -> 后端关流 -> DSH 子进程退出),
-   并清空排队消息, 避免对已删会话继续发起注定 404 的请求 */
+   并立刻从侧栏移除、切走当前会话, 避免对已删会话继续发起注定 404 的请求 */
 function onSessionsRemoved(ids: string[]) {
+  const wasActive = ids.includes(activeSessionId.value)
   for (const id of ids) {
+    removedIds.add(id)
     messageCache.delete(id)
     const run = runs[id]
-    if (!run) continue
-    run.queue.length = 0
-    run.ctl?.abort()
+    if (run) {
+      run.queue.length = 0
+      run.ctl?.abort()
+      delete runs[id]
+    }
   }
+  /* 先本地摘掉, 不必等列表接口回来, 侧栏即时消失 */
+  sessions.value = sessions.value.filter((s) => !ids.includes(s.id))
+  if (!wasActive) return
+  /* 当前会话被删: 清空上下文后交给随后的 changed 事件切换(没有会话时会新建) */
+  activeSessionId.value = ''
+  messages.value = []
+  attached.value = []
+  lastSavedFileKey = ''
+  tabs.value = []
+  activeTabId.value = ''
+  closeDrawer()
 }
 
 const examples = [
@@ -1549,7 +1572,8 @@ async function loadTeamScope(teamId: number | null) {
     return
   }
   try {
-    const list = await listSessions(teamId ?? undefined, 0)
+    const list = (await listSessions(teamId ?? undefined, 0))
+      .filter((s) => !removedIds.has(s.id))
     if (seq !== teamScopeSeq) return
     if (!list.length) {
       /* 该团队还没有会话: 建一个空的, 上下文从零开始 */
@@ -1584,7 +1608,7 @@ async function loadMoreSessions() {
       sessionsHasMore.value = false
       return
     }
-    sessions.value = sessions.value.concat(list)
+    sessions.value = sessions.value.concat(list.filter((s) => !removedIds.has(s.id)))
     sessionsOffset.value += list.length
     sessionsHasMore.value = list.length >= 100
   } catch {
