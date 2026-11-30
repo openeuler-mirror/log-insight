@@ -78,17 +78,16 @@ def _dir_bytes(root: Path) -> int:
     return total
 
 
-async def disk_usage_bytes(db: AsyncSession, user_id: int, team_id: int) -> int:
-    """统计用户在指定团队下所有会话工作区占用的磁盘字节数.
+async def disk_usage_bytes(user_id: int) -> int:
+    """统计用户共享本机导入目录占用的磁盘字节数.
 
-    基于 DiagnosisSession.workspace_bytes 缓存字段 (导入时增量累加), 避免
-    每次配额校验都全量 rglob 遍历所有会话目录导致上传卡死。
+    导入文件不再按会话存放, 统一落到 diagnosis/local/<user_id>, 因此配额直接以
+    该目录大小为准; du 放到后台线程执行, 避免大目录阻塞事件循环。
     """
-    total = (await db.execute(select(func.coalesce(func.sum(
-        DiagnosisSession.workspace_bytes), 0)).where(
-        DiagnosisSession.user_id == user_id,
-        DiagnosisSession.team_id == team_id))).scalar_one()
-    return int(total)
+    root = Path(settings.DATA_DIR) / "diagnosis" / "local" / str(user_id)
+    if not root.is_dir():
+        return 0
+    return await asyncio.to_thread(_dir_bytes, root)
 
 
 async def enforce_session_quota(db: AsyncSession, user_id: int,

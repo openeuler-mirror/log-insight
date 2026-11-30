@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query,
+                     UploadFile, status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
@@ -60,6 +61,19 @@ ARCHIVE_EXT = {".zip", ".gz", ".tgz", ".tar", ".bz2", ".xz", ".7z"}
 
 # 本机目录导入: 单次请求文件数上限 (前端一次选择可能拆成多批)
 CLIENT_UPLOAD_MAX_FILES = 500
+
+# 后台清理任务: 持有引用防止被垃圾回收
+_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _rmtree_later(path: Path) -> None:
+    """响应返回后再删会话工作区.
+
+    文件多时 rmtree 在 Windows 上可能耗时数秒, 放在请求里会让删除按钮一直转圈;
+    用独立任务在后台线程执行, 既不阻塞事件循环, 也不占用这条连接. """
+    task = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, True))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
 
 
 def _safe_rel_path(raw: str) -> Path:
@@ -321,12 +335,16 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
         "key_hint": "",
         "permission": settings.AGENT_PERMISSION_MODE,
         "models": [],
-        "skills": list_skills(),
+        "skills": [],
         "agentId": DEFAULT_AGENT_ID,
         "agentName": "",
-        "agents": _agent_options(),
+        "agents": [],
     }
-    runtime_ok, runtime_reason = runtime_ready()
+    # 以下三项都要读磁盘(智能体目录/PATH 查找), 放线程里执行, 避免阻塞事件循环拖慢
+    # 并发的会话切换请求
+    out["skills"] = await asyncio.to_thread(list_skills)
+    out["agents"] = await asyncio.to_thread(_agent_options)
+    runtime_ok, runtime_reason = await asyncio.to_thread(runtime_ready)
     if not runtime_ok:
         out["reason"] = runtime_reason
         return out
@@ -355,7 +373,7 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
     if profile is not None:
         out["agentId"] = profile.id
         out["agentName"] = profile.name
-        out["skills"] = list_skills(profile.id)
+        out["skills"] = await asyncio.to_thread(list_skills, profile.id)
         if not profile.available:
             out["reason"] = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
             return out
@@ -526,23 +544,29 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-@router.post("/sessions/{session_id}/uploads")
+@router.get("/local-root")
+def local_root(user: Annotated[User, Depends(get_current_user)]):
+    """用户共享本机导入目录根: 文件树一次性绑定, 切换会话不再重载."""
+    root = (Path(settings.DATA_DIR) / "diagnosis" / "local" / str(user.id)).resolve()
+    return {"root": str(root), "exists": root.is_dir()}
+
+
+@router.post("/local/uploads")
 async def upload_client_files(
-    session_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
     files: list[UploadFile] = File(...),
     paths: list[str] = Form(...),
     root_name: str = Form(""),
     force: bool = Form(False),
+    team_id: int = Form(0),
 ):
-    """导入浏览器所选本机目录/文件: 追加落盘到会话工作区, 返回工作区根路径.
+    """导入浏览器所选本机目录/文件: 追加落盘到用户共享本机目录, 返回目录根路径.
 
-    多次导入共用同一个工作区根(client), 同路径且内容一致的文件按 sha256 去重跳过;
-    前端以工作区根作为文件树根, 因此可以连续拖入多个目录/文件。
+    多次导入共用同一个共享根 (diagnosis/local/<user_id>), 同路径且内容一致的文件
+    按 sha256 去重跳过; 前端以共享根作为文件树根, 因此切换会话不再重新加载。
     force=True 时覆盖同路径副本(用于本机文件被外部改动后的同步, 大小可能不变)。
     """
-    s = await _load_session(db, user, session_id, manage=True)
     if not files:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "未选择文件")
     if len(files) != len(paths):
@@ -550,18 +574,17 @@ async def upload_client_files(
     if len(files) > CLIENT_UPLOAD_MAX_FILES:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             f"单次最多导入 {CLIENT_UPLOAD_MAX_FILES} 个文件")
-    base = (Path(settings.DATA_DIR) / "diagnosis" / str(s.id) / "client").resolve()
+    base = (Path(settings.DATA_DIR) / "diagnosis" / "local" / str(user.id)).resolve()
     name = _safe_rel_path(root_name).name if root_name else ""
     budget = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-    # 团队磁盘配额: 复用统一策略, 未启用时 limit=0 不校验
-    policy = team_policy(await db.get(Team, s.team_id)) if s.team_id else None
+    # 团队磁盘配额: 复用统一策略, 未指定团队/未启用时 limit=0 不校验
+    policy = team_policy(await db.get(Team, team_id)) if team_id else None
     disk_limit = (policy["max_disk_mb_per_user"] * 1024 * 1024
                   if policy and policy["quota_enabled"] else 0)
-    used = await disk_usage_bytes(db, user.id, s.team_id) if disk_limit else 0
+    used = await disk_usage_bytes(user.id) if disk_limit else 0
     total = 0
     saved = 0
     skipped = 0
-    added = 0
     created: list[Path] = []
     try:
         for file, raw in zip(files, paths):
@@ -587,8 +610,8 @@ async def upload_client_files(
                         if disk_limit and used + total > disk_limit:
                             raise HTTPException(
                                 status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                                f"工作区磁盘已超出团队配额（{policy['max_disk_mb_per_user']} MB），"
-                                "请删除旧会话或清理已导入文件")
+                                f"本机导入目录已超出团队配额（{policy['max_disk_mb_per_user']} MB），"
+                                "请清理已导入文件")
                         digest.update(chunk)
                         await asyncio.to_thread(out.write, chunk)
                 # 去重: 以实际读到的字节数与内容哈希为准, 不信任 multipart 元数据里的 size
@@ -604,7 +627,6 @@ async def upload_client_files(
             if not existed:
                 created.append(dest)
             saved += 1
-            added += size
     except Exception:
         # 本批次失败只回滚本次新建的文件; 已覆盖的历史副本保持原样(写入是原子的)
         for p in created:
@@ -616,10 +638,6 @@ async def upload_client_files(
 
     root = base / name if name else base
     root.mkdir(parents=True, exist_ok=True)
-    # 增量维护会话工作区字节数 (配额统计依赖该字段), 覆盖旧文件时按新大小近似
-    if added:
-        s.workspace_bytes = (s.workspace_bytes or 0) + added
-        await db.commit()
     return {"root": str(root), "workspace": str(base), "files": saved,
             "skipped": skipped, "size": total}
 
@@ -965,10 +983,8 @@ async def delete_session(session_id: uuid.UUID,
     await db.execute(sa_delete(DiagnosisMessage).where(DiagnosisMessage.session_id == s.id))
     await db.delete(s)
     await db.commit()
-    # 连同会话工作区(含本机目录导入的副本)一起清理, 避免磁盘无限增长;
-    # rmtree 可能遍历大量文件, 放到线程里执行避免阻塞事件循环
-    await asyncio.to_thread(
-        shutil.rmtree, Path(settings.DATA_DIR) / "diagnosis" / str(sid), True)
+    # 工作区(含本机目录导入的副本)后台清理, 不让用户等文件删完
+    _rmtree_later(Path(settings.DATA_DIR) / "diagnosis" / str(sid))
     return {"detail": "会话已删除"}
 
 
@@ -988,15 +1004,8 @@ async def batch_delete_sessions(body: BatchDeleteSessionsIn,
     await db.execute(sa_delete(DiagnosisMessage).where(DiagnosisMessage.session_id.in_(ids)))
     await db.execute(sa_delete(DiagnosisSession).where(DiagnosisSession.id.in_(ids)))
     await db.commit()
-    # 工作区清理放线程池执行, 避免大量文件删除阻塞事件循环;
-    # 分批提交 (8 个/批) 以免占满共享 to_thread 线程池, 拖慢同期的上传写入等操作
-    pending = list(ids)
-    while pending:
-        batch, pending = pending[:8], pending[8:]
-        await asyncio.gather(*(
-            asyncio.to_thread(shutil.rmtree, Path(settings.DATA_DIR) / "diagnosis" / str(sid), True)
-            for sid in batch
-        ))
+    for sid in ids:
+        _rmtree_later(Path(settings.DATA_DIR) / "diagnosis" / str(sid))
     return {"deleted": len(ids)}
 
 
@@ -1372,7 +1381,8 @@ async def _pin_existing_report(db: AsyncSession, session_id: uuid.UUID,
     for src in present:
         dest = dest_dir / src.name
         if not dest.is_file():
-            shutil.copy2(src, dest)
+            # 报告可能较大, 复制放线程里, 避免打开会话时阻塞事件循环
+            await asyncio.to_thread(shutil.copy2, src, dest)
         blocks.append({
             "kind": "artifact",
             "name": src.name,

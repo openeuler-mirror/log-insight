@@ -274,7 +274,10 @@ def read_tree(
 
 
 def _client_workspace(target: Path) -> tuple[str, Path] | None:
-    """target 位于 <DATA_DIR>/diagnosis/<会话>/client 内时返回 (会话 id, client 根)."""
+    """target 位于 <DATA_DIR>/diagnosis/<会话>/client 内时返回 (会话 id, client 根).
+
+    仅用于兼容早期按会话存放的导入副本; 新导入统一落到用户共享目录 local/<用户 id>。
+    """
     diag = (Path(settings.DATA_DIR) / "diagnosis").resolve()
     try:
         rel = target.relative_to(diag)
@@ -290,12 +293,35 @@ def _client_workspace(target: Path) -> tuple[str, Path] | None:
     return parts[0], (diag / parts[0] / "client").resolve()
 
 
+def _shared_local_workspace(target: Path) -> tuple[int, Path] | None:
+    """target 位于 <DATA_DIR>/diagnosis/local/<用户 id> 内时返回 (用户 id, 共享根)."""
+    diag = (Path(settings.DATA_DIR) / "diagnosis").resolve()
+    try:
+        rel = target.relative_to(diag)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if len(parts) < 2 or parts[0] != "local":
+        return None
+    try:
+        user_id = int(parts[1])
+    except ValueError:
+        return None
+    return user_id, (diag / "local" / parts[1]).resolve()
+
+
 async def _require_owned_workspace(db: AsyncSession, user: User, target: Path) -> Path:
-    """校验目标确属某个会话的 client 工作区, 且当前用户可管理该会话."""
+    """校验目标确属可写工作区: 用户共享本机导入目录, 或早期按会话存放的 client 副本."""
+    shared = _shared_local_workspace(target)
+    if shared is not None:
+        uid, root = shared
+        if not (is_platform_admin(user) or user.id == uid):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "无权操作该用户的本机导入文件")
+        return root
     ws = _client_workspace(target)
     if ws is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN,
-                            "服务器文件为只读，仅支持操作本机导入到会话工作区的副本")
+                            "服务器文件为只读，仅支持操作本机导入的文件")
     sid, client_root = ws
     sess = (await db.execute(select(DiagnosisSession).where(
         DiagnosisSession.id == sid))).scalar_one_or_none()
@@ -310,8 +336,8 @@ async def _require_owned_workspace(db: AsyncSession, user: User, target: Path) -
 async def delete_entry(path: str,
                        db: Annotated[AsyncSession, Depends(get_db)],
                        user: Annotated[User, Depends(get_current_user)]):
-    """删除文件/目录(递归): 服务器侧文件对诊断功能只读, 仅允许删除会话工作区中
-    client/... 内由本机导入的副本, 且不允许删除 client 根本身."""
+    """删除文件/目录(递归): 服务器侧文件对诊断功能只读, 仅允许删除用户共享本机
+    导入目录 (local/<用户 id>) 或早期会话工作区 client/... 内的副本, 且不允许删除根."""
     target = _resolve(path)
     client_root = await _require_owned_workspace(db, user, target)
     if target == client_root:

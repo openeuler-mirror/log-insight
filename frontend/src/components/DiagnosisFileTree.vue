@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /* 左·文件树: 两种数据源
    - 团队日志: 渲染传入的 nodes, 点击文件由视图读取 DB 内文件;
-   - 本地目录(本机导入): 把客户端电脑上的文件/文件夹直接拖入列表, 上传到会话工作区后按 /api/fs 浏览;
+   - 本地目录(本机导入): 把客户端电脑上的文件/文件夹直接拖入列表, 上传到用户共享本机目录后按 /api/fs 浏览;
      拖拽按内容自动分辨目录/文件并保留层级;
      磁盘变更(SSE)只定点刷新受影响的已加载目录, 保留展开态。
    通用交互: 点击打开 / 勾选多选(目录整选) / 拖拽加入提问上下文。 */
@@ -29,13 +29,13 @@ const props = withDefaults(
     rootSeq?: number
     events?: FsChange[]
     activeId?: string
-    /* 当前会话 id: 本机导入需要写入会话工作区 */
-    sessionId?: string
+    /* 本机导入配额所属团队 id (可选) */
+    teamId?: number | null
     /* 外部(会话记录)恢复的勾选, 变化时同步到树 */
     selectedIds?: string[]
   }>(),
   { nodes: () => [], loading: false, rootPath: '', rootSeq: 0, events: () => [],
-    source: 'log', sessionId: '', selectedIds: () => [] },
+    source: 'log', teamId: null, selectedIds: () => [] },
 )
 const emit = defineEmits<{
   open: [file: Attach, payload?: FilePayload]
@@ -550,10 +550,6 @@ async function uploadLocal(
     showNotice('目录为空，没有可导入的文件')
     return
   }
-  if (!props.sessionId) {
-    localError.value = '请先新建或选择会话，再导入本机目录或文件'
-    return
-  }
   if (items.length > CLIENT_DIR_MAX_FILES) {
     localError.value = `文件过多（${items.length} 个），最多导入 ${CLIENT_DIR_MAX_FILES} 个`
     return
@@ -591,7 +587,7 @@ async function uploadLocal(
     const workers = Array.from({ length: Math.min(3, batches.length) }, async () => {
       while (cursor < batches.length) {
         const b = batches[cursor++]
-        const res = await uploadClientDir(props.sessionId, b, { rootName })
+        const res = await uploadClientDir(b, { rootName, teamId: props.teamId ?? undefined })
         workspace = res.workspace || res.root
         importedRoot = res.root
         skipped += res.skipped ?? 0

@@ -271,7 +271,7 @@ export const batchDeleteSessions = (ids: string[]) =>
 
 export interface ClientUploadResult {
   root: string
-  /* 会话工作区根(client): 多次导入共用, 前端以它为树根实现追加 */
+  /* 用户共享本机导入目录根(local/<用户 id>): 多次导入共用, 前端以它为树根实现追加 */
   workspace: string
   files: number
   /* 同路径且内容一致(sha256 比对)已存在而跳过的数量 */
@@ -279,11 +279,13 @@ export interface ClientUploadResult {
   size: number
 }
 
-/** 把浏览器所选本机目录/文件分批追加到会话工作区, 返回工作区根路径 */
+/** 用户共享本机导入目录根: 文件树一次性绑定, 切换会话不再重载 */
+export const localRoot = () => get<{ root: string; exists: boolean }>('/diagnosis/local-root')
+
+/** 把浏览器所选本机目录/文件分批追加到用户共享本机导入目录, 返回目录根路径 */
 export async function uploadClientDir(
-  sessionId: string,
   items: Array<{ file: File; path: string }>,
-  meta: { rootName: string; force?: boolean },
+  meta: { rootName: string; force?: boolean; teamId?: number },
 ): Promise<ClientUploadResult> {
   const form = new FormData()
   for (const it of items) {
@@ -292,8 +294,9 @@ export async function uploadClientDir(
   }
   form.append('root_name', meta.rootName)
   if (meta.force) form.append('force', 'true')
+  if (meta.teamId) form.append('team_id', String(meta.teamId))
   const token = localStorage.getItem(TOKEN_KEY) ?? ''
-  const resp = await fetch(`/api/diagnosis/sessions/${sessionId}/uploads`, {
+  const resp = await fetch(`/api/diagnosis/local/uploads`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
     body: form,
