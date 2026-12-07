@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (LoginRequest, RefreshRequest, RegisterRequest, TokenResponse,
@@ -42,11 +43,16 @@ async def register(body: RegisterRequest, db: Annotated[AsyncSession, Depends(ge
         avatar_hue=(sum(ord(c) for c in username) * 37) % 360,
         roles=[user_role] if user_role is not None else [],
     )
-    db.add(user)
-    await db.flush()
-    await ensure_free_membership(db, user.id)
-    log_audit(db, user, "注册账号", f"用户 {username}（自动加入 Free 团队）")
-    await db.commit()
+    try:
+        db.add(user)
+        await db.flush()
+        await ensure_free_membership(db, user.id)
+        log_audit(db, user, "注册账号", f"用户 {username}（自动加入 Free 团队）")
+        await db.commit()
+    except IntegrityError:
+        # 并发注册同一用户名/邮箱时, SELECT 查重可能同时通过, 最终由唯一索引兜底
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "用户名或邮箱已被占用")
     return TokenResponse(
         access_token=create_access_token(str(user.id)),
         refresh_token=create_refresh_token(str(user.id)),

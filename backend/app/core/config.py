@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # 内置管理员初始密码 (仅首次创建 admin 账号时生效; 生产环境必须通过环境变量覆盖)
+    ADMIN_INIT_PASSWORD: str = "admin"
 
     # 数据库 / 缓存
     DATABASE_URL: str = "postgresql+asyncpg://loginsight:loginsight@localhost:5432/loginsight"

@@ -98,7 +98,7 @@ async def seed_initial_data() -> None:
         admin = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()
         if admin is None:
             admin = User(username="admin", email="admin@loginsight.local",
-                         hashed_password=hash_password("admin"),
+                         hashed_password=hash_password(settings.ADMIN_INIT_PASSWORD),
                          display_name="管理员", roles=[admin_role])
             db.add(admin)
         await db.commit()

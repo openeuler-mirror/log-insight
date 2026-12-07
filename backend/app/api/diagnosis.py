@@ -64,6 +64,21 @@ CLIENT_UPLOAD_MAX_FILES = 500
 
 # 后台清理任务: 持有引用防止被垃圾回收
 _BG_TASKS: set[asyncio.Task] = set()
+# rmtree 并发上限: 批量删除大量大会话时, 避免同时起过多线程耗尽 IO/句柄
+_RMTREE_MAX_CONCURRENCY = 4
+_rmtree_sem: asyncio.Semaphore | None = None
+
+
+def _get_rmtree_sem() -> asyncio.Semaphore:
+    global _rmtree_sem
+    if _rmtree_sem is None:
+        _rmtree_sem = asyncio.Semaphore(_RMTREE_MAX_CONCURRENCY)
+    return _rmtree_sem
+
+
+async def _rmtree_worker(path: Path) -> None:
+    async with _get_rmtree_sem():
+        await asyncio.to_thread(shutil.rmtree, path, True)
 
 
 def _rmtree_later(path: Path) -> None:
@@ -71,7 +86,7 @@ def _rmtree_later(path: Path) -> None:
 
     文件多时 rmtree 在 Windows 上可能耗时数秒, 放在请求里会让删除按钮一直转圈;
     用独立任务在后台线程执行, 既不阻塞事件循环, 也不占用这条连接. """
-    task = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, True))
+    task = asyncio.create_task(_rmtree_worker(path))
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
 
@@ -315,6 +330,23 @@ async def _team_selection(db: AsyncSession, user: User, team_id: int):
     return await db.get(DiagnosisUserTeamSelection, (user.id, team_id))
 
 
+# 团队状态里读磁盘/子进程查找的结果缓存: 短时间不变, TTL 后过期重算,
+# 避免每次切换会话都重复扫智能体目录 / PATH 查找, 拖慢前端响应.
+_STATUS_CACHE_TTL_SECONDS = 30.0
+_status_cache: dict[str, tuple[float, object]] = {}
+
+
+async def _cached_status_call(key: str, fn, *args):
+    """把阻塞的磁盘/PATH 查找放进线程并缓存 TTL 秒, key 区分不同入参."""
+    now = time.monotonic()
+    hit = _status_cache.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    value = await asyncio.to_thread(fn, *args)
+    _status_cache[key] = (now + _STATUS_CACHE_TTL_SECONDS, value)
+    return value
+
+
 async def _team_status(db: AsyncSession, user: User, team_id: int | None = None) -> dict:
     """团队级模型状态: 当前团队、当前模型、是否就绪."""
     out = {
@@ -340,11 +372,11 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
         "agentName": "",
         "agents": [],
     }
-    # 以下三项都要读磁盘(智能体目录/PATH 查找), 放线程里执行, 避免阻塞事件循环拖慢
-    # 并发的会话切换请求
-    out["skills"] = await asyncio.to_thread(list_skills)
-    out["agents"] = await asyncio.to_thread(_agent_options)
-    runtime_ok, runtime_reason = await asyncio.to_thread(runtime_ready)
+    # 以下三项都要读磁盘(智能体目录/PATH 查找), 放线程里执行并加 TTL 缓存,
+    # 避免阻塞事件循环拖慢并发的会话切换请求
+    out["skills"] = await _cached_status_call("skills", list_skills)
+    out["agents"] = await _cached_status_call("agents", _agent_options)
+    runtime_ok, runtime_reason = await _cached_status_call("runtime_ready", runtime_ready)
     if not runtime_ok:
         out["reason"] = runtime_reason
         return out
@@ -373,7 +405,7 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
     if profile is not None:
         out["agentId"] = profile.id
         out["agentName"] = profile.name
-        out["skills"] = await asyncio.to_thread(list_skills, profile.id)
+        out["skills"] = await _cached_status_call(f"skills:{profile.id}", list_skills, profile.id)
         if not profile.available:
             out["reason"] = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
             return out

@@ -149,7 +149,7 @@ uvicorn app.main:app --reload --port 8000
 python -m app.worker
 ```
 
-默认全局管理员账号：`admin / admin`（用户名与默认密码均为 admin，首次登录后请修改）。API 文档：http://localhost:8000/docs
+默认全局管理员账号：`admin / admin`（用户名与默认密码均为 admin；可用环境变量 `ADMIN_INIT_PASSWORD` 覆盖初始密码，仅首次创建 admin 账号时生效，**生产环境必须修改默认密码**）。API 文档：http://localhost:8000/docs
 
 > **启动顺序**：PostgreSQL / Redis → API（`uvicorn`）→ Worker（`python -m app.worker`）→ 前端。API 与 Worker 需同时运行，否则上传的日志任务只会入队而不会被执行。
 
