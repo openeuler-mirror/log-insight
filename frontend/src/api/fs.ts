@@ -49,6 +49,13 @@ export const fetchTree = (path: string, depth?: number) =>
 export const fetchList = (path: string) =>
   get<{ path: string; entries: FsEntry[]; truncated: boolean }>('/fs/list', { path })
 
+/** 递归枚举目录下所有文件路径(勾选整个目录时一次性取全) */
+export const fetchDescendants = (path: string, limit?: number) =>
+  get<{ path: string; files: string[]; truncated: boolean }>(
+    '/fs/descendants',
+    limit ? { path, limit } : { path },
+  )
+
 /** 读取文件内容(图片只返回元信息, 前端走 rawUrl 取二进制) */
 export const fetchFile = (path: string) => get<FsReadResult>('/fs/read', { path })
 /** 写入文本文件(仅允许会话工作区内的本机导入副本, 用于编辑后同步给助手) */

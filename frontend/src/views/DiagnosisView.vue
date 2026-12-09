@@ -6,6 +6,7 @@ import DiagnosisFileTree from '@/components/DiagnosisFileTree.vue'
 import DiagnosisFileReader from '@/components/DiagnosisFileReader.vue'
 import DiagnosisInspector from '@/components/DiagnosisInspector.vue'
 import ComposerModelMenu from '@/components/diagnosis/ComposerModelMenu.vue'
+import ComposerAgentMenu from '@/components/diagnosis/ComposerAgentMenu.vue'
 import ComposerKbMenu from '@/components/diagnosis/ComposerKbMenu.vue'
 import ComposerTaskDock from '@/components/diagnosis/ComposerTaskDock.vue'
 import AssistantTurn from '@/components/diagnosis/AssistantTurn.vue'
@@ -19,7 +20,12 @@ import { useRbacStore } from '@/stores/rbac'
 import type { Attach, FilePayload, ReaderTab } from '@/components/diagnosis/diagnosisFiles'
 import { hasLocalHandles, localHandleCount, pollLocalChanges, refreshLocalStamp } from '@/components/diagnosis/localHandles'
 import { apiError } from '@/api/http'
-import { fetchFile as fetchFsFile, rawUrl, watchUrl, type FsChange } from '@/api/fs'
+import { fetchFile as fetchFsFile, fetchDescendants, rawUrl, watchUrl, type FsChange } from '@/api/fs'
+import {
+  collectLocalFiles,
+  collectLogFiles,
+  type FileLinkTarget,
+} from '@/components/diagnosis/fileLinks'
 import {
   agentStatus,
   createSession,
@@ -30,6 +36,7 @@ import {
   listFiles,
   listMessages,
   listSessions,
+  localRoot,
   patchSession,
   readArtifact,
   readFile as fetchFileContent,
@@ -52,15 +59,29 @@ import {
 /* ---------------- 侧栏 / 日志面板宽度 ---------------- */
 const LEFT_MIN = 240
 const LEFT_MAX = 400
+const LEFT_DEFAULT = 276
 const DRAWER_MIN = 360
-const DRAWER_MAX = 760
+const DRAWER_DEFAULT = 560
+/* 任意一栏都可拖到 20px: 此时以窄条形式展示, 点击窄条展开 */
+const PANE_MIN = 20
+/* 对话栏宽度低于该值时收起为窄条 */
+const CHAT_RAIL_MAX = 240
 
-const leftW = ref(276)
-const leftCollapsed = ref(false)
+const diagEl = ref<HTMLElement | null>(null)
+const chatEl = ref<HTMLElement | null>(null)
+
+const leftW = ref(LEFT_DEFAULT)
 const historyOpen = ref(true)
 const filesOpen = ref(true)
-const drawerW = ref(560)
-const drawerVisible = ref(false)
+const drawerW = ref(DRAWER_DEFAULT)
+/* 折叠前的宽度: 重新展开时恢复 */
+const drawerRestoreW = ref(DRAWER_DEFAULT)
+const chatNarrow = ref(false)
+let chatRO: ResizeObserver | null = null
+
+const leftNarrow = computed(() => leftW.value <= PANE_MIN)
+const drawerNarrow = computed(() => drawerW.value <= PANE_MIN)
+const drawerShown = computed(() => tabs.value.length > 0)
 
 type DragSide = 'left' | 'drawer'
 let dragging: DragSide | null = null
@@ -69,13 +90,28 @@ let dragStartW = 0
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 
+function diagWidth() {
+  return diagEl.value?.clientWidth || window.innerWidth
+}
+/* 中栏上限: 保证右侧对话栏至少留 20px */
+function drawerMax() {
+  return Math.max(PANE_MIN, diagWidth() - leftW.value - 10 - PANE_MIN)
+}
+/* 松开时若小于最小可用宽度: 靠左折叠到 20px, 否则吸附回最小宽度 */
+function snapPane(w: number, min: number) {
+  if (w >= min) return w
+  return w <= (min + PANE_MIN) / 2 ? PANE_MIN : min
+}
+
 function onMove(e: MouseEvent) {
   if (!dragging) return
   const dx = e.clientX - dragStartX
-  if (dragging === 'left') leftW.value = clamp(dragStartW + dx, LEFT_MIN, LEFT_MAX)
-  else drawerW.value = clamp(dragStartW + dx, DRAWER_MIN, DRAWER_MAX)
+  if (dragging === 'left') leftW.value = clamp(dragStartW + dx, PANE_MIN, LEFT_MAX)
+  else drawerW.value = clamp(dragStartW + dx, PANE_MIN, drawerMax())
 }
 function stopDrag() {
+  if (dragging === 'left') leftW.value = snapPane(leftW.value, LEFT_MIN)
+  else if (dragging === 'drawer') drawerW.value = snapPane(drawerW.value, DRAWER_MIN)
   dragging = null
   window.removeEventListener('mousemove', onMove)
   window.removeEventListener('mouseup', stopDrag)
@@ -92,7 +128,28 @@ function startDrag(side: DragSide, e: MouseEvent) {
   document.body.style.userSelect = 'none'
 }
 function toggleLeft() {
-  leftCollapsed.value = !leftCollapsed.value
+  leftW.value = leftNarrow.value ? LEFT_DEFAULT : PANE_MIN
+}
+/* 中栏折叠/展开: 顶栏「日志原文」按钮与栏内 × 共用这两个入口 */
+function closeDrawer() {
+  if (!drawerNarrow.value) drawerRestoreW.value = drawerW.value
+  drawerW.value = PANE_MIN
+  traceOpen.value = false
+  stopTracePoll()
+}
+function reopenDrawer() {
+  if (!tabs.value.length) return
+  drawerW.value = clamp(Math.max(drawerRestoreW.value, DRAWER_MIN), DRAWER_MIN, drawerMax())
+}
+/* 对话栏折叠/展开: 对话宽度由剩余空间决定, 通过中栏让位实现 */
+function expandChat() {
+  const avail = diagWidth() - leftW.value - 10
+  drawerW.value = clamp(avail - 520, PANE_MIN, Math.max(PANE_MIN, avail - PANE_MIN))
+}
+function collapseChat() {
+  if (!drawerShown.value) return
+  const avail = diagWidth() - leftW.value - 10
+  drawerW.value = clamp(avail - PANE_MIN, PANE_MIN, Math.max(PANE_MIN, avail - PANE_MIN))
 }
 
 /* ---------------- 运行状态 / 团队模型 ---------------- */
@@ -154,6 +211,36 @@ async function onModelChange(payload: { teamId: number; modelRowId: number; reas
   }
 }
 
+/* 切换智能体: 与模型共用 team selection, 按「用户 + 团队」记忆 */
+function activeModelRowId(): number {
+  const team = catalog.value.find((t) => t.id === status.value?.teamId)
+  if (!team) return 0
+  const byModel = team.models.find(
+    (m) => m.modelId === status.value?.model || m.name === status.value?.modelName,
+  )
+  return byModel?.rowId || team.selection?.modelRowId || team.models[0]?.rowId || 0
+}
+
+async function onAgentChange(agentId: string) {
+  const teamId = status.value?.teamId
+  const rowId = activeModelRowId()
+  if (!teamId || !rowId) {
+    errorText.value = '请先选择可用模型, 再切换智能体'
+    return
+  }
+  try {
+    status.value = await saveTeamSelection({
+      team_id: teamId,
+      model_row_id: rowId,
+      reasoning: status.value?.reasoning || '',
+      agent_id: agentId,
+    })
+    await loadCatalog()
+  } catch (e) {
+    errorText.value = apiError(e)
+  }
+}
+
 /* ---------------- 日志文件 ---------------- */
 const fileNodes = ref<FileNode[]>([])
 const filesLoading = ref(false)
@@ -201,6 +288,8 @@ function scheduleSaveFiles() {
 
 /* 会话局部更新: PATCH 后把返回值合并回 sessions 列表 */
 async function patchAndMergeSession(sid: string, payload: Parameters<typeof patchSession>[1]) {
+  /* 会话已删除: 丢弃延迟(去抖)触发的写入, 避免报「诊断会话不存在」 */
+  if (removedIds.has(sid)) return undefined
   try {
     const updated = await patchSession(sid, payload)
     const idx = sessions.value.findIndex((s) => s.id === sid)
@@ -291,6 +380,9 @@ function createFsWatch(): FsWatch {
 
 const clientWatch = createFsWatch()
 
+/* 本机导入配额按当前团队校验: 优先取团队范围, 其次取当前会话团队 */
+const activeLocalTeamId = computed(() => teamsStore.activeTeamId ?? status.value?.teamId ?? null)
+
 /* 路径归属判断(分隔符/大小写不敏感): 勾选与事件刷新按面板划分 */
 function isUnder(path: string, root: string) {
   if (!root) return false
@@ -304,6 +396,67 @@ function isUnder(path: string, root: string) {
 function pickClientRoot(path: string) {
   /* 句柄按完整工作区路径做键, 切换/新导入不会误匹配, 无需在此丢弃旧句柄 */
   clientWatch.bind(path)
+}
+
+/* 一次性拉取用户共享本机导入目录根并绑定: 切换会话不再重新加载文件树 */
+async function loadLocalRoot() {
+  try {
+    const r = await localRoot()
+    clientWatch.bind(r.exists ? r.root : '')
+    /* 未打开本机导入面板时不保持磁盘监听, 由 setSource('local') 再启动 */
+    if (sourceMode.value !== 'local') clientWatch.stop()
+  } catch (e) {
+    errorText.value = apiError(e)
+  }
+}
+
+/* ---------------- 回复内的文件引用 → 点击打开 ---------------- */
+/* 团队日志: 直接来自文件树; 本机导入: 树是懒加载的, 单独取一次全量路径
+   (否则回复里引用到深层文件时无法解析) */
+const logFileTargets = computed(() => collectLogFiles(fileNodes.value))
+const localFileTargets = ref<FileLinkTarget[]>([])
+let localTargetsRoot = ''
+
+async function loadLocalFileTargets(root: string) {
+  if (!root) {
+    localTargetsRoot = ''
+    localFileTargets.value = []
+    return
+  }
+  if (root === localTargetsRoot) return
+  localTargetsRoot = root
+  try {
+    const r = await fetchDescendants(root, 5000)
+    if (localTargetsRoot !== root) return  // 期间已切换工作区
+    localFileTargets.value = collectLocalFiles(r.files)
+  } catch {
+    localFileTargets.value = []
+    localTargetsRoot = ''
+  }
+}
+
+watch(() => clientWatch.root.value, (root) => void loadLocalFileTargets(root), {
+  immediate: true,
+})
+
+const fileLinkTargets = computed(() => [...logFileTargets.value, ...localFileTargets.value])
+
+/* 打开回复中引用的文件: 本机文件按路径从磁盘读, 团队日志走原有接口 */
+async function openFileRef(target: FileLinkTarget) {
+  if (target.source !== 'local') {
+    await openFile({ id: target.id, name: target.name, path: target.path })
+    return
+  }
+  try {
+    const r = await fetchFsFile(target.path)
+    const content = r.kind === 'image' ? rawUrl(target.path) : (r.content ?? '')
+    await openFile(
+      { id: target.path, name: target.name, path: target.path, size: fmtSize(r.size) },
+      { kind: r.kind, content, lang: r.lang },
+    )
+  } catch (e) {
+    errorText.value = apiError(e)
+  }
 }
 
 /* 资源管理器导入: 选择本机文件 / 文件夹(由文件树负责上传与句柄登记) */
@@ -335,7 +488,7 @@ function relUnder(root: string, path: string) {
 
 async function syncLocalChanges() {
   if (localSyncing || document.hidden) return
-  if (!hasLocalHandles() || !activeSessionId.value) return
+  if (!hasLocalHandles()) return
   const root = clientWatch.root.value
   if (!root) return
   /* 句柄多时拉长实际轮询间隔(定时器仍每 4s 触发), 避免大目录反复全量 stat */
@@ -350,9 +503,10 @@ async function syncLocalChanges() {
       if (!rel) continue
       try {
         /* force: 外部改动可能保持同样大小, 不能按「同大小去重」跳过 */
-        await uploadClientDir(activeSessionId.value, [{ file: ch.file, path: rel }], {
+        await uploadClientDir([{ file: ch.file, path: rel }], {
           rootName: '',
           force: true,
+          teamId: activeLocalTeamId.value ?? undefined,
         })
         /* 同步成功才推进指纹(取本次上传的指纹); 失败保留旧指纹, 下一轮仍能重新发现同一改动 */
         await refreshLocalStamp(ch.path, {
@@ -374,22 +528,17 @@ function onFileSaved(tab: ReaderTab, text: string) {
   tab.original = text
 }
 
-/* 会话切换: 还原本机工作区, 并恢复该会话勾选的文件 */
+/* 会话切换: 共享本机目录不随会话变化, 只恢复该会话勾选的文件 */
 function applySessionRoot(sess?: SessionInfo) {
   /* 勾选随会话持久化 */
   attached.value = (sess?.selectedFiles ?? []) as Attach[]
   /* 恢复即已持久化的内容, 树同步 emit 回环时跳过冗余 PATCH */
   lastSavedFileKey = filesKey()
   dirtyPaths.clear()
-  const clientPath = sess?.clientRoot || ''
-  /* 切会话时保留已导入的句柄: 键含完整工作区路径, 切回来仍可继续编辑本机文件 */
-  clientWatch.bind(clientPath)
-  if (clientPath) sourceMode.value = 'local'
 }
 
-/* 释放本地目录数据源的全部瞬时状态并断开监听(已导入的句柄保留, 刷新/切回仍可编辑) */
+/* 新建会话: 共享本机目录树保持不变, 只清掉与已打开阅读器相关的瞬时状态 */
 function resetLocal() {
-  clientWatch.bind('')
   dirtyPaths.clear()
   if (reloadTimer !== null) {
     window.clearTimeout(reloadTimer)
@@ -490,7 +639,7 @@ function onFsEvent(ev: FsChange) {
     t.name = name
     t.path = ev.path
     fileCache.delete(oldId)
-    fileCache.set(ev.path, t)
+    cachePut(ev.path, t)
   }
   scheduleReload(t.id)
 }
@@ -501,6 +650,25 @@ watch(() => clientWatch.events.value.length, () => clientWatch.drain(onFsEvent))
 const tabs = ref<ReaderTab[]>([])
 const activeTabId = ref('')
 const fileCache = new Map<string, ReaderTab>()
+/* 已关闭 tab 的内容缓存上限: 超过后按 LRU 淘汰, 避免大文件预览导致内存持续增长 */
+const FILE_CACHE_MAX = 8
+function cacheGet(id: string): ReaderTab | undefined {
+  const t = fileCache.get(id)
+  if (t) {
+    fileCache.delete(id)
+    fileCache.set(id, t)  // 刷新为最近使用
+  }
+  return t
+}
+function cachePut(id: string, tab: ReaderTab) {
+  if (fileCache.has(id)) fileCache.delete(id)
+  fileCache.set(id, tab)
+  while (fileCache.size > FILE_CACHE_MAX) {
+    const oldest = fileCache.keys().next().value
+    if (oldest === undefined) break
+    fileCache.delete(oldest)
+  }
+}
 
 function fmtSize(bytes?: number) {
   if (!bytes || bytes < 0) return ''
@@ -511,8 +679,9 @@ function fmtSize(bytes?: number) {
 }
 
 async function openFile(f: Attach, payload?: FilePayload) {
-  drawerVisible.value = true
-  const cached = fileCache.get(f.id)
+  /* 中栏若处于折叠窄条状态, 打开文件时自动展开 */
+  if (drawerNarrow.value) drawerW.value = drawerRestoreW.value
+  const cached = cacheGet(f.id)
   if (cached) {
     if (!tabs.value.some((t) => t.id === f.id)) tabs.value.push(cached)
     activeTabId.value = f.id
@@ -540,7 +709,7 @@ async function openFile(f: Attach, payload?: FilePayload) {
         lang: p.lang,
       }
     }
-    fileCache.set(f.id, tab)
+    cachePut(f.id, tab)
     tabs.value.push(tab)
     activeTabId.value = tab.id
     traceOpen.value = false
@@ -592,7 +761,7 @@ async function loadTrace(callId: string) {
 }
 
 function openToolTrace(tool: ToolBlock) {
-  drawerVisible.value = true
+  reopenDrawer()
   traceOpen.value = true
   trace.value = null
   traceError.value = ''
@@ -631,15 +800,7 @@ function closeTab(id: string) {
   if (i < 0) return
   tabs.value.splice(i, 1)
   if (activeTabId.value === id) activeTabId.value = tabs.value[Math.max(0, i - 1)]?.id ?? ''
-  if (!tabs.value.length) drawerVisible.value = false
-}
-function closeDrawer() {
-  drawerVisible.value = false
-  traceOpen.value = false
-  stopTracePoll()
-}
-function reopenDrawer() {
-  if (tabs.value.length) drawerVisible.value = true
+  if (!tabs.value.length) drawerW.value = DRAWER_DEFAULT
 }
 function attachFromReader(tab: ReaderTab) {
   const a: Attach = { id: tab.id, name: tab.name, path: tab.path, size: tab.size }
@@ -653,9 +814,21 @@ function attachFromReader(tab: ReaderTab) {
 
 /* ---------------- 会话 ---------------- */
 const sessions = ref<SessionInfo[]>([])
+const sessionsOffset = ref(0)
+const sessionsHasMore = ref(false)
+const sessionsLoadingMore = ref(false)
 const activeSessionId = ref('')
 const messages = ref<ChatMessage[]>([])
 const loadingSession = ref(false)
+/* 已加载过的会话消息: 切回时先渲染缓存, 再静默校验, 避免每次都闪「正在加载会话」 */
+const messageCache = new Map<string, ChatMessage[]>()
+
+/* 消息变化(新回复/删除)同步进缓存; 未落库的 live 流式消息不缓存 */
+watch(messages, (list) => {
+  const sid = activeSessionId.value
+  if (!sid) return
+  messageCache.set(sid, list.filter((m) => m.id !== 'live'))
+})
 const bodyRef = ref<HTMLElement | null>(null)
 
 const currentSession = computed(() => sessions.value.find((s) => s.id === activeSessionId.value))
@@ -739,19 +912,14 @@ async function onKbChange(payload: { selectedIds: number[]; topK: number }) {
   })
 }
 
-/* 输入框展示当前会话实际使用的模型 (未显式切换时取向会话快照) */
-const composerStatus = computed<AgentStatus | null>(() => {
-  if (!status.value) return null
-  const sess = currentSession.value
-  if (pickedModel.value || !sess?.model) return status.value
-  return {
-    ...status.value,
-    teamId: sess.teamId ?? status.value.teamId,
-    provider: sess.provider || status.value.provider,
-    model: sess.model,
-    modelName: sess.modelName || sess.model,
-    reasoning: sess.reasoning || '',
-  }
+/* 输入框模型 = 我在该团队当前选择的模型; 切换会话不回退到历史会话的旧模型 */
+const activeModel = computed(() => {
+  const s = status.value
+  if (!s?.teamId) return undefined
+  const team = catalog.value.find((t) => t.id === s.teamId)
+  const row = team?.models.find((m) => m.modelId === s.model)
+  if (!row) return undefined
+  return { modelRowId: row.rowId, reasoning: s.reasoning || '' }
 })
 
 async function scrollBottom() {
@@ -769,6 +937,20 @@ function onBodyScroll() {
   if (el) atBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
+/* 流式期间每帧最多滚动一次, 避免高频 SSE 块反复触发布局 */
+let scrollRaf = 0
+function scheduleScrollBottom() {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    const el = bodyRef.value
+    if (el) {
+      el.scrollTop = el.scrollHeight
+      onBodyScroll()
+    }
+  })
+}
+
 async function jumpBottom() {
   await nextTick()
   const el = bodyRef.value
@@ -782,18 +964,33 @@ async function jumpBottom() {
 }
 
 async function loadMessageList(id: string) {
-  loadingSession.value = true
+  /* 已删除的会话不再拉取, 否则会得到「诊断会话不存在」 */
+  if (removedIds.has(id)) return
+  /* 看过的会话直接用缓存渲染, 不再显示「正在加载会话」占位, 再静默拉一次最新 */
+  const cached = messageCache.get(id)
+  if (cached) {
+    const run0 = runs[id]
+    messages.value = run0?.running && run0.live ? [...cached, run0.live] : [...cached]
+    applySessionRoot(sessions.value.find((s) => s.id === id))
+    if (!run0?.running) resetRun(id)
+  }
+  loadingSession.value = !cached
   pickedModel.value = null
   try {
     const rows = await listMessages(id)
     /* 快速连续切换会话时, 丢弃已不是当前会话的过期响应 */
     if (activeSessionId.value !== id) return
     const run = runs[id]
+    const base = [...rows]
     /* 该会话正在后台跑: live 消息尚未落库, 重新挂回列表末尾继续接收事件 */
     if (run?.running && run.live) rows.push(run.live)
     messages.value = rows
-    applySessionRoot(sessions.value.find((s) => s.id === id))
-    if (!run?.running) resetRun(id)
+    messageCache.set(id, base)
+    if (!cached) {
+      /* 首次进入: 占位期间不渲染消息, 取回后再恢复勾选与滚动 */
+      applySessionRoot(sessions.value.find((s) => s.id === id))
+      if (!run?.running) resetRun(id)
+    }
   } catch (e) {
     errorText.value = apiError(e)
   } finally {
@@ -809,26 +1006,47 @@ async function selectSession(id: string) {
   traceOpen.value = false
   /* 允许切走正在诊断的会话: 该轮次在后台继续, 切回来重新挂上进度 */
   activeSessionId.value = id
+  /* 模型状态按团队生效: 团队未变时沿用已有状态, 避免每次切会话都打一次慢接口 */
   const sess = sessions.value.find((s) => s.id === id)
-  if (sess?.teamId) void refreshStatus(sess.teamId)
+  if (sess?.teamId && sess.teamId !== status.value?.teamId) void refreshStatus(sess.teamId)
   await loadMessageList(id)
+}
+
+/* 已删除的会话: 列表刷新时不再「补回」, 也不再对其发请求 */
+const removedIds = new Set<string>()
+
+/* 重新拉取会话列表: 保留当前正在查看、但服务端快照里暂时还没有的会话.
+   后台轮次完成时的快照可能与「并发新建会话」交错, 若直接覆盖会把刚建好的会话从
+   侧栏顶掉(表现为会话突然消失); 这里把当前会话补回, 保证它始终留在列表里。
+   但已删除的会话必须排除, 否则删掉后又会被补回, 继续点击就报「诊断会话不存在」 */
+async function reloadSessionList() {
+  const fresh = await listSessions(teamsStore.activeTeamId ?? undefined, 0)
+  const active = activeSessionId.value
+  const cur = sessions.value.find((s) => s.id === active)
+  if (active && cur && !removedIds.has(active) && !fresh.some((s) => s.id === active)) {
+    fresh.unshift(cur)
+  }
+  sessions.value = fresh.filter((s) => !removedIds.has(s.id))
+  sessionsOffset.value = sessions.value.length
+  sessionsHasMore.value = sessions.value.length >= 100
+  return sessions.value
 }
 
 async function refreshSessions() {
   try {
-    sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined)
-    if (!sessions.value.some((s) => s.id === activeSessionId.value)) {
-      const next = sessions.value[0]
-      if (next) {
-        activeSessionId.value = next.id
-        if (next.teamId) void refreshStatus(next.teamId)
-        await loadMessageList(next.id)
-      } else {
-        await addSession()
-      }
-    }
+    await reloadSessionList()
   } catch {
     /* 忽略 */
+  }
+  if (!sessions.value.some((s) => s.id === activeSessionId.value)) {
+    const next = sessions.value[0]
+    if (next) {
+      activeSessionId.value = next.id
+      if (next.teamId) void refreshStatus(next.teamId)
+      await loadMessageList(next.id)
+    } else {
+      await addSession()
+    }
   }
 }
 
@@ -996,16 +1214,35 @@ function mergeUsage(msg: ChatMessage, run: RunState, raw: unknown) {
   run.usage.total = 0
 }
 
-function fileBlocks(m: ChatMessage) {
-  return m.blocks.filter(
-    (b): b is Extract<MessageBlock, { kind: 'file' }> => b.kind === 'file',
-  )
+type FileBlock = Extract<MessageBlock, { kind: 'file' }>
+/* file 块在消息创建后不再增删, 按消息对象缓存, 避免列表重渲染时反复 filter */
+const fileBlocksCache = new WeakMap<ChatMessage, FileBlock[]>()
+function fileBlocks(m: ChatMessage): FileBlock[] {
+  let v = fileBlocksCache.get(m)
+  if (!v) {
+    v = m.blocks.filter((b): b is FileBlock => b.kind === 'file')
+    fileBlocksCache.set(m, v)
+  }
+  return v
 }
 
 function textBlocks(m: ChatMessage) {
   return m.blocks.filter(
     (b): b is Extract<MessageBlock, { kind: 'text' }> => b.kind === 'text',
   )
+}
+
+/* 文件标签过多时只渲染前若干, 其余折叠为「展开全部」, 降低单条消息的 DOM 规模 */
+const FILE_CHIPS_COLLAPSE = 30
+const filesExpanded = ref<Record<string, boolean>>({})
+function visibleFileBlocks(m: ChatMessage) {
+  const all = fileBlocks(m)
+  if (all.length <= FILE_CHIPS_COLLAPSE) return all
+  return filesExpanded.value[String(m.id)] ? all : all.slice(0, FILE_CHIPS_COLLAPSE)
+}
+function toggleFileList(m: ChatMessage) {
+  const key = String(m.id)
+  filesExpanded.value[key] = !filesExpanded.value[key]
 }
 
 /* 消息复制: 悬停浮现操作栏, 只取正文 text 块 (思考/工具不算) */
@@ -1020,8 +1257,10 @@ async function copyMessage(m: ChatMessage) {
   copyTimer = window.setTimeout(() => { copiedId.value = '' }, 1600)
 }
 
-onBeforeUnmount(() => window.clearTimeout(copyTimer))
-
+onBeforeUnmount(() => {
+  window.clearTimeout(copyTimer)
+  if (scrollRaf) window.cancelAnimationFrame(scrollRaf)
+})
 /* 消息删除: 生成中的消息等价于停止本轮并从列表移除, 已落库的走接口删除 */
 const removingId = ref<string | number>('')
 
@@ -1093,9 +1332,13 @@ function send() {
   }
   const sid = activeSessionId.value
   if (!sid) return
+  if (attached.value.length > 200) {
+    errorText.value = `本次提问最多附加 200 个文件，当前已选 ${attached.value.length} 个，请减少勾选`
+    return
+  }
   const { refs, files } = snapshotContext()
   const run = runOf(sid)
-  const model = pickedModel.value ? { ...pickedModel.value } : undefined
+  const model = pickedModel.value ? { ...pickedModel.value } : activeModel.value
   if (run.running) {
     // 正在处理: 进入排队, 当前轮结束或被停止后依次自动发送
     run.queue.push({ id: ++queuedSeq, text, refs, files, model })
@@ -1185,7 +1428,7 @@ async function runTurn(
         }
         applyStreamEvent(live, run, event, data)
         /* 会话已切走, 或用户上翻查看历史时不跟随; 流式内容照常累积 */
-        if (visible() && atBottom.value) void scrollBottom()
+        if (visible() && atBottom.value) scheduleScrollBottom()
       },
     }, ctl.signal, model ?? {})
   } catch (e) {
@@ -1209,7 +1452,7 @@ async function runTurn(
     }
     // 刷新会话标题与排序 (仍限定当前团队, 否则会把其他团队的会话带出来)
     try {
-      sessions.value = await listSessions(teamsStore.activeTeamId ?? undefined)
+      await reloadSessionList()
     } catch {
       /* 忽略 */
     }
@@ -1226,14 +1469,30 @@ function stop() {
 }
 
 /* 删除会话时终止其运行中的轮次: 复用停止链路 (连接断开 -> 后端关流 -> DSH 子进程退出),
-   并清空排队消息, 避免对已删会话继续发起注定 404 的请求 */
+   并立刻从侧栏移除、切走当前会话, 避免对已删会话继续发起注定 404 的请求 */
 function onSessionsRemoved(ids: string[]) {
+  const wasActive = ids.includes(activeSessionId.value)
   for (const id of ids) {
+    removedIds.add(id)
+    messageCache.delete(id)
     const run = runs[id]
-    if (!run) continue
-    run.queue.length = 0
-    run.ctl?.abort()
+    if (run) {
+      run.queue.length = 0
+      run.ctl?.abort()
+      delete runs[id]
+    }
   }
+  /* 先本地摘掉, 不必等列表接口回来, 侧栏即时消失 */
+  sessions.value = sessions.value.filter((s) => !ids.includes(s.id))
+  if (!wasActive) return
+  /* 当前会话被删: 清空上下文后交给随后的 changed 事件切换(没有会话时会新建) */
+  activeSessionId.value = ''
+  messages.value = []
+  attached.value = []
+  lastSavedFileKey = ''
+  tabs.value = []
+  activeTabId.value = ''
+  closeDrawer()
 }
 
 const examples = [
@@ -1301,7 +1560,7 @@ async function loadTeamScope(teamId: number | null) {
   tabs.value = []
   fileCache.clear()
   activeTabId.value = ''
-  drawerVisible.value = false
+  drawerW.value = DRAWER_DEFAULT
   errorText.value = ''
   try {
     const [st] = await Promise.all([agentStatus(teamId ?? undefined), loadCatalog()])
@@ -1313,7 +1572,8 @@ async function loadTeamScope(teamId: number | null) {
     return
   }
   try {
-    const list = await listSessions(teamId ?? undefined)
+    const list = (await listSessions(teamId ?? undefined, 0))
+      .filter((s) => !removedIds.has(s.id))
     if (seq !== teamScopeSeq) return
     if (!list.length) {
       /* 该团队还没有会话: 建一个空的, 上下文从零开始 */
@@ -1328,11 +1588,33 @@ async function loadTeamScope(teamId: number | null) {
       return
     }
     sessions.value = list
+    sessionsOffset.value = list.length
+    sessionsHasMore.value = list.length >= 100
     activeSessionId.value = list[0].id
     await loadMessageList(list[0].id)
   } catch (e) {
     if (seq !== teamScopeSeq) return
     errorText.value = apiError(e)
+  }
+}
+
+/* 历史会话分页: 追加加载更早的会话 */
+async function loadMoreSessions() {
+  if (!sessionsHasMore.value || sessionsLoadingMore.value) return
+  sessionsLoadingMore.value = true
+  try {
+    const list = await listSessions(teamsStore.activeTeamId ?? undefined, sessionsOffset.value)
+    if (!list.length) {
+      sessionsHasMore.value = false
+      return
+    }
+    sessions.value = sessions.value.concat(list.filter((s) => !removedIds.has(s.id)))
+    sessionsOffset.value += list.length
+    sessionsHasMore.value = list.length >= 100
+  } catch {
+    /* 忽略 */
+  } finally {
+    sessionsLoadingMore.value = false
   }
 }
 
@@ -1343,12 +1625,22 @@ watch(() => teamsStore.activeTeamId, (id) => {
 onMounted(async () => {
   document.addEventListener('click', closeLocalMenu)
   localPollTimer = window.setInterval(() => void syncLocalChanges(), 4000)
+  /* 观察对话栏实际宽度: 低于阈值时渲染为可点击的窄条 */
+  if (chatEl.value) {
+    chatRO = new ResizeObserver((entries) => {
+      chatNarrow.value = entries[0].contentRect.width <= CHAT_RAIL_MAX
+    })
+    chatRO.observe(chatEl.value)
+  }
   void loadFiles()
+  void loadLocalRoot()
   await loadTeamScope(teamsStore.activeTeamId ?? null)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeLocalMenu)
+  chatRO?.disconnect()
+  chatRO = null
   if (localPollTimer !== null) {
     window.clearInterval(localPollTimer)
     localPollTimer = null
@@ -1370,9 +1662,9 @@ const phaseText = computed(() => {
 </script>
 
 <template>
-  <div class="diag">
+  <div ref="diagEl" class="diag">
     <!-- ============ 左: 资料栏 ============ -->
-    <aside v-if="!leftCollapsed" class="sidebar" :style="{ width: leftW + 'px' }">
+    <aside class="sidebar" :class="{ 'is-rail': leftNarrow }" :style="{ width: leftW + 'px' }">
       <!-- 历史会话 -->
       <section class="side-sec side-sec--history" :class="{ 'is-collapsed': !historyOpen }">
         <header class="side-sec-head" @click="historyOpen = !historyOpen">
@@ -1388,9 +1680,12 @@ const phaseText = computed(() => {
           v-if="historyOpen"
           :sessions="sessions"
           :active-id="activeSessionId"
+          :has-more="sessionsHasMore"
+          :loading-more="sessionsLoadingMore"
           @select="selectSession($event.id)"
           @changed="refreshSessions"
           @removed="onSessionsRemoved"
+          @load-more="loadMoreSessions"
         />
       </section>
 
@@ -1470,7 +1765,7 @@ const phaseText = computed(() => {
               :root-seq="clientWatch.seq.value"
               :events="clientWatch.events.value"
               :active-id="activeTabId"
-              :session-id="activeSessionId"
+              :team-id="activeLocalTeamId"
               :selected-ids="clientSelectedIds"
               @open="openFile"
               @select="onClientSelect"
@@ -1498,16 +1793,19 @@ const phaseText = computed(() => {
           :tools="inspectorTools"
         />
       </section>
+      <div v-if="leftNarrow" class="pane-rail" title="展开资料栏" @click="leftW = LEFT_DEFAULT">
+        <Icon name="chevron-right" :size="13" />
+        <span class="rail-text">资料</span>
+      </div>
     </aside>
     <div
-      v-if="!leftCollapsed"
       class="resizer"
-      title="拖动调整侧栏宽度"
+      title="拖动调整侧栏宽度（最小 20px）"
       @mousedown="startDrag('left', $event)"
     ></div>
 
     <!-- ============ 中: 按需展开的日志原文 ============ -->
-    <aside v-if="drawerVisible" class="drawer" :style="{ width: drawerW + 'px' }">
+    <aside v-if="drawerShown" class="drawer" :class="{ 'is-rail': drawerNarrow }" :style="{ width: drawerW + 'px' }">
       <div class="drawer-head">
         <b>{{ drawerTitle }}</b>
         <span v-if="!traceOpen" class="o-text-3">默认只读</span>
@@ -1543,22 +1841,26 @@ const phaseText = computed(() => {
         @attach="attachFromReader"
         @saved="onFileSaved"
       />
+      <div v-if="drawerNarrow" class="pane-rail" title="展开日志原文" @click="reopenDrawer">
+        <Icon name="chevron-right" :size="13" />
+        <span class="rail-text">日志原文</span>
+      </div>
     </aside>
     <div
-      v-if="drawerVisible"
+      v-if="drawerShown"
       class="resizer resizer--drawer"
-      title="拖动调整日志面板宽度"
+      title="拖动调整日志面板宽度（最小 20px）"
       @mousedown="startDrag('drawer', $event)"
     ></div>
 
     <!-- ============ 右: 诊断对话 ============ -->
-    <main class="chat">
+    <main ref="chatEl" class="chat" :class="{ 'is-rail': chatNarrow }">
       <header class="chat-head">
         <div class="head-left">
           <button
             class="icon-btn"
-            :class="{ 'is-on': !leftCollapsed }"
-            :title="leftCollapsed ? '显示侧栏' : '隐藏侧栏'"
+            :class="{ 'is-on': !leftNarrow }"
+            :title="leftNarrow ? '显示侧栏' : '隐藏侧栏'"
             @click="toggleLeft"
           >
             <Icon name="sidebar" :size="15" />
@@ -1567,10 +1869,19 @@ const phaseText = computed(() => {
           <span v-if="running" class="pill pill--run">诊断中</span>
         </div>
         <div class="head-actions">
-          <button v-if="tabs.length" class="o-btn o-btn--sm log-btn" @click="reopenDrawer">
+          <button
+            v-if="tabs.length"
+            class="o-btn o-btn--sm log-btn"
+            :class="{ 'is-on': !drawerNarrow }"
+            :title="drawerNarrow ? '展开日志原文' : '收起日志原文'"
+            @click="drawerNarrow ? reopenDrawer() : closeDrawer()"
+          >
             <Icon name="file" :size="13" />
             <span class="log-label">日志原文</span>
             <span class="log-count">({{ tabs.length }})</span>
+          </button>
+          <button v-if="drawerShown" class="icon-btn" title="收起对话" @click="collapseChat">
+            <Icon name="chevron-right" :size="15" />
           </button>
         </div>
       </header>
@@ -1609,18 +1920,33 @@ const phaseText = computed(() => {
                   class="pill pill--run msg-live"
                   >生成中</span>
 
-                <div v-if="fileBlocks(m).length" class="msg-files">
-                  <span v-for="(b, i) in fileBlocks(m)" :key="i" class="msg-file o-mono">
-                    <Icon name="file" :size="12" />
-                    {{ b.name }}
-                  </span>
+                <div v-if="fileBlocks(m).length" class="msg-files-wrap">
+                  <div v-if="fileBlocks(m).length > 12" class="msg-files-count">
+                    引用 {{ fileBlocks(m).length }} 个文件
+                  </div>
+                  <div class="msg-files">
+                    <span v-for="(b, i) in visibleFileBlocks(m)" :key="i" class="msg-file o-mono">
+                      <Icon name="file" :size="12" />
+                      {{ b.name }}
+                    </span>
+                    <button
+                      v-if="fileBlocks(m).length > FILE_CHIPS_COLLAPSE"
+                      type="button"
+                      class="msg-files-toggle"
+                      @click="toggleFileList(m)"
+                    >
+                      {{ filesExpanded[String(m.id)] ? '收起' : `展开全部 ${fileBlocks(m).length} 个` }}
+                    </button>
+                  </div>
                 </div>
 
                 <AssistantTurn
                   v-if="m.role === 'assistant'"
                   :message="m"
                   :running="running && m.id === 'live'"
+                  :file-targets="fileLinkTargets"
                   @open-tool="openToolTrace"
+                  @open-file="openFileRef"
                 />
                 <div v-if="m.role === 'assistant' && artifactBlocks(m).length" class="artifacts">
                   <div v-for="item in artifactBlocks(m)" :key="item.path" class="artifact">
@@ -1739,9 +2065,15 @@ const phaseText = computed(() => {
           ></textarea>
           <div class="composer-bar">
             <div class="composer-left">
+              <ComposerAgentMenu
+                :status="status"
+                :disabled="running"
+                @change="onAgentChange"
+                @created="refreshStatus(status?.teamId ?? undefined)"
+              />
               <ComposerModelMenu
                 :catalog="catalog"
-                :status="composerStatus"
+                :status="status"
                 :disabled="running"
                 @change="onModelChange"
               />
@@ -1786,6 +2118,10 @@ const phaseText = computed(() => {
           </div>
           <ErrorAlert v-if="errorText" :text="errorText" style="margin-top: 8px" @close="errorText = ''" />
         </div>
+      </div>
+      <div v-if="chatNarrow" class="pane-rail" title="展开诊断对话" @click="expandChat">
+        <Icon name="chevron-left" :size="13" />
+        <span class="rail-text">诊断对话</span>
       </div>
     </main>
   </div>
@@ -1948,8 +2284,9 @@ const phaseText = computed(() => {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 34px;
+  height: 42px;
   padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--border);
   cursor: pointer;
   user-select: none;
 }
@@ -2214,11 +2551,35 @@ const phaseText = computed(() => {
 .msg-live {
   margin-bottom: 6px;
 }
+.msg-files-wrap {
+  margin-bottom: 6px;
+}
+.msg-files-count {
+  font-size: 11px;
+  color: var(--text-4);
+  margin-bottom: 4px;
+}
+.msg-files-toggle {
+  font-size: 11px;
+  color: var(--primary);
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  cursor: pointer;
+  align-self: flex-start;
+}
+.msg-files-toggle:hover {
+  text-decoration: underline;
+}
 .msg-files {
   display: flex;
   flex-wrap: wrap;
+  align-content: flex-start;
   gap: 6px;
-  margin-bottom: 6px;
+  /* 引用文件很多时限制高度并在气泡内滚动, 避免一条消息占满整屏 */
+  max-height: 96px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 .msg-file {
   display: inline-flex;
@@ -2507,6 +2868,10 @@ const phaseText = computed(() => {
   gap: 6px;
   flex-wrap: wrap;
   margin-bottom: 8px;
+  /* 勾选文件过多时限制高度, 避免输入区把对话区挤没 */
+  max-height: 76px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .ctx-label {
   font-size: 12px;
@@ -2655,12 +3020,42 @@ const phaseText = computed(() => {
 
 .chat {
   flex: 1;
-  min-width: 420px;
+  min-width: 20px;
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--surface);
   container-type: inline-size;
+  overflow: hidden;
+}
+/* 三栏折叠窄条: 最窄 20px, 点击展开 */
+.pane-rail {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  background: var(--surface);
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+}
+.pane-rail:hover {
+  background: var(--surface-3);
+}
+.rail-text {
+  writing-mode: vertical-rl;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+/* 窄条态: 仅显示窄条本身 */
+.sidebar.is-rail > .side-sec,
+.drawer.is-rail > :not(.pane-rail),
+.chat.is-rail > :not(.pane-rail) {
+  display: none;
 }
 .chat-head {
   flex: none;
@@ -2920,18 +3315,21 @@ const phaseText = computed(() => {
 }
 .drawer {
   flex: 0 1 auto;
-  min-width: 300px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
   background: var(--surface);
+  overflow: hidden;
 }
 .drawer-head {
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 14px;
+  height: 42px;
+  padding: 0 14px;
+  box-sizing: border-box;
   border-bottom: 1px solid var(--border);
   background: var(--surface-3);
 }
@@ -2989,24 +3387,6 @@ const phaseText = computed(() => {
 @media (max-width: 1100px) {
   .example-grid {
     grid-template-columns: 1fr;
-  }
-}
-@media (max-width: 1280px) {
-  .diag {
-    position: relative;
-  }
-  .drawer {
-    position: absolute;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    z-index: 60;
-    max-width: 80%;
-    border-radius: 0;
-    box-shadow: 14px 0 32px rgba(15, 23, 42, 0.16);
-  }
-  .resizer--drawer {
-    display: none;
   }
 }
 </style>

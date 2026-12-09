@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.core.database import get_db
-from app.core.deps import get_current_user, require_team_perm
+from app.core.deps import ensure_team_configurable, get_current_user, require_team_perm
 from app.models.llm import LlmUsageEvent, TeamLlmModel, TeamLlmProvider
 from app.models.team import Team
 from app.models.user import User
@@ -62,6 +62,32 @@ class RerankIn(BaseModel):
     api_key: str | None = None  # 空=保持原密钥
 
 
+def _require_llm_manage():
+    """llm:manage + 系统团队 (Free) 仅其创建者 (admin) 可改."""
+    async def checker(
+        trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    ):
+        user, team, _role = trio
+        ensure_team_configurable(team, user)
+        return trio
+    return checker
+
+
+def _require_llm_view():
+    """查看模型清单: 需 llm:manage; 系统团队 (Free) 成员可只读查看."""
+    async def checker(
+        trio: Annotated[tuple, Depends(require_team_perm("llm:use"))],
+    ):
+        user, team, role = trio
+        if team.is_system:
+            return trio
+        from app.core.team_rbac import team_role_has_perm
+        if not team_role_has_perm(role, "llm:manage"):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "需要团队权限: llm:manage")
+        return trio
+    return checker
+
+
 def _rerank_public(cfg: dict | None) -> dict:
     cfg = cfg or {}
     has_key = bool(cfg.get("api_key_enc") or cfg.get("api_key"))
@@ -87,7 +113,7 @@ async def get_team_rerank(
 @router.put("/rerank")
 async def put_team_rerank(
     body: RerankIn,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio
@@ -207,7 +233,7 @@ async def list_team_providers(
 async def save_team_provider(
     provider: str,
     body: ProviderIn,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     user, team, _role = trio
@@ -243,7 +269,7 @@ async def save_team_provider(
 @router.delete("/providers/{provider}")
 async def delete_team_provider(
     provider: str,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
     force: bool = Query(False),
 ):
@@ -273,7 +299,7 @@ async def delete_team_provider(
 async def discover_team_models(
     provider: str,
     body: DiscoverIn,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio
@@ -296,7 +322,7 @@ async def discover_team_models(
 @router.get("/providers/{provider}/models")
 async def list_team_models(
     provider: str,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_view())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio
@@ -312,7 +338,7 @@ async def list_team_models(
 async def save_team_models(
     provider: str,
     body: ModelsIn,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """以本次提交的清单为准: 新增/更新, 未提交的模型置为停用 (保留显示名称)."""
@@ -360,7 +386,7 @@ async def save_team_models(
 async def patch_team_model(
     row_id: int,
     body: ModelPatch,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio
@@ -385,7 +411,7 @@ async def patch_team_model(
 @router.put("/models/{row_id}/default")
 async def set_default_model(
     row_id: int,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio
@@ -406,7 +432,7 @@ async def set_default_model(
 @router.delete("/models/{row_id}")
 async def delete_team_model(
     row_id: int,
-    trio: Annotated[tuple, Depends(require_team_perm("llm:manage"))],
+    trio: Annotated[tuple, Depends(_require_llm_manage())],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     _, team, _role = trio

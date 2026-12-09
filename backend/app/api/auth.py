@@ -1,21 +1,62 @@
-"""认证: 登录 / 刷新 / 登出 / 当前用户."""
+"""认证: 注册 / 登录 / 刷新 / 登出 / 当前用户."""
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.schemas import LoginRequest, RefreshRequest, TokenResponse, UserInfo
+from app.api.schemas import (LoginRequest, RefreshRequest, RegisterRequest, TokenResponse,
+                             UserInfo)
 from app.core.audit import log_audit
 from app.core.database import get_db
-from app.core.deps import get_current_user, get_redis
-from app.core.security import create_access_token, create_refresh_token, decode_token, verify_password
+from app.core.deps import ensure_free_membership, get_current_user, get_redis
+from app.core.security import (create_access_token, create_refresh_token, decode_token,
+                               hash_password, verify_password)
 from app.models.team import Team, TeamMember
-from app.models.user import User
+from app.models.user import Role, User
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 bearer = HTTPBearer(auto_error=False)
+
+
+@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+async def register(body: RegisterRequest, db: Annotated[AsyncSession, Depends(get_db)]):
+    """自助注册: 创建普通账号并自动加入 Free 团队, 返回登录令牌."""
+    username = body.username.strip()
+    # 用户名/邮箱不区分大小写去重, 避免 Admin/ADMIN 这类近似账号(尤其是 admin)
+    if (await db.execute(select(User.id).where(
+            func.lower(User.username) == username.lower()))).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, "用户名已被占用")
+    email = body.email.strip() or f"{username}@loginsight.local"
+    if (await db.execute(select(User.id).where(
+            func.lower(User.email) == email.lower()))).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, "邮箱已被占用")
+
+    user_role = (await db.execute(select(Role).where(Role.name == "user"))).scalar_one_or_none()
+    user = User(
+        username=username,
+        email=email,
+        hashed_password=hash_password(body.password),
+        display_name=body.display_name.strip() or username,
+        avatar_hue=(sum(ord(c) for c in username) * 37) % 360,
+        roles=[user_role] if user_role is not None else [],
+    )
+    try:
+        db.add(user)
+        await db.flush()
+        await ensure_free_membership(db, user.id)
+        log_audit(db, user, "注册账号", f"用户 {username}（自动加入 Free 团队）")
+        await db.commit()
+    except IntegrityError:
+        # 并发注册同一用户名/邮箱时, SELECT 查重可能同时通过, 最终由唯一索引兜底
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "用户名或邮箱已被占用")
+    return TokenResponse(
+        access_token=create_access_token(str(user.id)),
+        refresh_token=create_refresh_token(str(user.id)),
+    )
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -28,6 +69,7 @@ async def login(body: LoginRequest, db: Annotated[AsyncSession, Depends(get_db)]
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户名或密码错误")
     if not user.is_active:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "用户已禁用")
+    await ensure_free_membership(db, user.id)  # 存量无团队账号登录时补入 Free
     log_audit(db, user, "登录平台", "Web 控制台")
     await db.commit()
     return TokenResponse(

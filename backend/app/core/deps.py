@@ -133,7 +133,8 @@ def require_permission(*permission_codes: str):
 
 
 def is_platform_admin(user: User) -> bool:
-    return "admin" in {r.name for r in user.roles}
+    """全局管理员: 仅内置 admin 账号 (用户名 admin), 角色 admin 不再等同全局管理员."""
+    return user.username == "admin"
 
 
 async def load_team_role(db: AsyncSession, user: User, team_id: int):
@@ -163,6 +164,34 @@ async def ensure_team_perm(db: AsyncSession, user: User, team_id: int, perm: str
     if not team_role_has_perm(role, perm):
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"需要团队权限: {perm}")
     return team, role
+
+
+async def ensure_free_membership(db: AsyncSession, user_id: int) -> None:
+    """用户当前不属于任何团队时, 自动加入系统默认团队 (Free).
+
+    覆盖注册、登录补入、主动退出、被移出团队、所属团队被删除等场景.
+    """
+    from app.models.team import Team, TeamMember
+
+    has_team = (await db.execute(
+        select(TeamMember.id).where(TeamMember.user_id == user_id).limit(1))).first()
+    if has_team:
+        return
+    free = (await db.execute(
+        select(Team).where(Team.is_system.is_(True)).limit(1))).scalars().first()
+    if free is not None:
+        db.add(TeamMember(team_id=free.id, user_id=user_id, role="member"))
+        await db.flush()
+
+
+def ensure_team_configurable(team, user: User) -> None:
+    """系统默认团队 (Free) 的信息 / 大模型 / 规则集仅其创建者 (admin) 可改."""
+    if not getattr(team, "is_system", False):
+        return
+    if getattr(team, "owner_user_id", None) == user.id:
+        return
+    raise HTTPException(status.HTTP_403_FORBIDDEN,
+                        "该团队由系统管理员（admin）统一管理，其他成员无权操作")
 
 
 def require_team_perm(perm: str):

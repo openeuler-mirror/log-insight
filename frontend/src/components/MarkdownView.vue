@@ -5,6 +5,12 @@ import { marked } from 'marked'
 
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   if (node.tagName === 'A') {
+    const href = node.getAttribute('href') || ''
+    /* 指向左侧文件树的内链: 保持站内锚点, 不新开窗口, 由上层接管点击 */
+    if (href.startsWith('#diag-')) {
+      node.setAttribute('data-diag-file', '1')
+      return
+    }
     node.setAttribute('target', '_blank')
     node.setAttribute('rel', 'noopener noreferrer')
   }
@@ -22,12 +28,23 @@ function renderMarkdown(text: string): string {
 import { computed } from 'vue'
 
 const props = defineProps<{ text: string }>()
+const emit = defineEmits<{ diagLink: [index: string] }>()
 
 const html = computed(() => renderMarkdown(props.text))
+
+/* 站内文件链接(#diag-<序号>): 阻止跳转, 把序号交给使用方去打开对应文件 */
+function onClick(e: MouseEvent) {
+  const el = (e.target as HTMLElement | null)?.closest?.('a')
+  if (!el) return
+  const href = el.getAttribute('href') || ''
+  if (!href.startsWith('#diag-')) return
+  e.preventDefault()
+  emit('diagLink', href.slice('#diag-'.length))
+}
 </script>
 
 <template>
-  <div class="md" v-html="html"></div>
+  <div class="md" v-html="html" @click="onClick"></div>
 </template>
 
 <style scoped>
@@ -110,6 +127,11 @@ const html = computed(() => renderMarkdown(props.text))
 .md :deep(th) { background: var(--surface-3); font-weight: 600; }
 .md :deep(a) { color: var(--primary); text-decoration: none; }
 .md :deep(a:hover) { text-decoration: underline; }
+/* 指向左侧文件树的内链: 用虚下划线区分普通外链 */
+.md :deep(a[data-diag-file]) {
+  border-bottom: 1px dashed currentColor;
+  cursor: pointer;
+}
 .md :deep(hr) { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
 .md :deep(img) { max-width: 100%; }
 .md :deep(input[type='checkbox']) { margin-right: 4px; vertical-align: middle; }

@@ -91,6 +91,11 @@ function submit() {
         </button>
       </form>
 
+      <div class="alt">
+        还没有账号？<RouterLink to="/register">注册新账号</RouterLink>
+        <span class="o-text-3">（注册后自动加入 Free 团队）</span>
+      </div>
+
       <div class="divider"><span>演示账号 · 密码统一 demo123</span></div>
 
       <div class="accounts">
@@ -192,6 +197,20 @@ function submit() {
   margin: 22px 0 14px;
   color: var(--text-3);
   font-size: 12px;
+}
+.alt {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.alt a {
+  color: var(--primary);
+  text-decoration: none;
+  font-weight: 500;
+}
+.alt a:hover {
+  text-decoration: underline;
 }
 .divider::before,
 .divider::after {

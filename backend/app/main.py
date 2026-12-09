@@ -1,6 +1,7 @@
 """API 服务入口: uvicorn app.main:app"""
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 
 from fastapi import FastAPI
@@ -27,6 +28,29 @@ logging.basicConfig(level=logging.DEBUG if get_settings().DEBUG else logging.INF
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
+
+# 诊断会话保留期清理: 每小时扫描一次; Redis 锁保证多实例下只有一个 API 进程执行
+RETENTION_LOCK_KEY = "loginsight:diagnosis_retention"
+RETENTION_INTERVAL_SECONDS = 3600
+
+
+async def _diagnosis_retention_loop(redis: Redis) -> None:
+    """按团队 retention 策略清理过期诊断会话 (策略未启用时为空操作)."""
+    from app.modules.diagnosis.policy import cleanup_expired_sessions
+
+    while True:
+        try:
+            locked = await redis.set(RETENTION_LOCK_KEY, "1",
+                                     nx=True, ex=RETENTION_INTERVAL_SECONDS)
+            if locked:
+                removed = await cleanup_expired_sessions()
+                if removed:
+                    logger.info("诊断会话保留期清理: 删除 %d 条", removed)
+        except Exception:  # noqa: BLE001 清理失败不能影响服务
+            logger.exception("诊断会话保留期清理失败")
+        await asyncio.sleep(RETENTION_INTERVAL_SECONDS)
+
 
 # 演示账号 (密码统一 demo123, 仅演示用; 生产环境 SEED_DEMO_DATA=False 关闭)
 DEMO_USERS = [
@@ -40,7 +64,7 @@ DEMO_USERS = [
 
 
 async def seed_initial_data() -> None:
-    """初始化 (幂等): 权限/角色 + 默认管理员 admin/admin123 + 演示数据."""
+    """初始化 (幂等): 权限/角色 + 全局管理员 admin/admin + 演示数据."""
     async with AsyncSessionLocal() as db:
         # ---- 权限: 旧 5 个 + 新 17 个原子权限点 ----
         perms = {
@@ -74,9 +98,26 @@ async def seed_initial_data() -> None:
         admin = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()
         if admin is None:
             admin = User(username="admin", email="admin@loginsight.local",
-                         hashed_password=hash_password("admin123"),
+                         hashed_password=hash_password(settings.ADMIN_INIT_PASSWORD),
                          display_name="管理员", roles=[admin_role])
             db.add(admin)
+        await db.commit()
+
+    # ---- 系统默认团队 Free (始终创建): 新注册/无团队账号自动加入, 配置由平台管理员维护 ----
+    async with AsyncSessionLocal() as db:
+        admin = (await db.execute(select(User).where(User.username == "admin"))).scalar_one_or_none()
+        free = (await db.execute(select(Team).where(Team.is_system.is_(True)))).scalars().first()
+        if free is None and admin is not None:
+            free = Team(name="Free",
+                        desc="系统默认团队：注册后自动加入，大模型与规则集由系统管理员统一配置",
+                        owner_user_id=admin.id, is_system=True)
+            db.add(free)
+            await db.flush()
+        if free is not None and admin is not None:
+            joined = (await db.execute(select(TeamMember).where(
+                TeamMember.team_id == free.id, TeamMember.user_id == admin.id))).scalar_one_or_none()
+            if joined is None:
+                db.add(TeamMember(team_id=free.id, user_id=admin.id, role="team_admin"))
         await db.commit()
 
     if settings.SEED_DEMO_DATA:
@@ -346,7 +387,11 @@ async def lifespan(app: FastAPI):
             await lock_conn.execute(text("SELECT pg_advisory_unlock(823713)"))
             await lock_conn.commit()
     await seed_initial_data()
+    retention_task = asyncio.create_task(_diagnosis_retention_loop(redis))
     yield
+    retention_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await retention_task
     await redis.aclose()
 
 

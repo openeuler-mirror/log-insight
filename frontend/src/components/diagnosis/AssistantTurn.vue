@@ -1,15 +1,24 @@
 <script setup lang="ts">
 /* 一轮助手回复: 正文常显, 思考/工具折叠, 轮末用量行 */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import FoldChevron from './FoldChevron.vue'
 import FoldSection from './FoldSection.vue'
 import type { ChatMessage, KbBlock, ToolBlock } from '@/api/diagnosis'
 import Icon from '@/components/Icon.vue'
 import MarkdownView from '@/components/MarkdownView.vue'
+import { linkifyFiles, type FileLinkTarget } from './fileLinks'
 import { toolLabel } from './toolLabel'
 
-const props = defineProps<{ message: ChatMessage; running?: boolean }>()
-const emit = defineEmits<{ openTool: [tool: ToolBlock] }>()
+const props = defineProps<{
+  message: ChatMessage
+  running?: boolean
+  /* 左侧文件树里的全部文件: 回复中引用到时渲染成可点击链接 */
+  fileTargets?: FileLinkTarget[]
+}>()
+const emit = defineEmits<{
+  openTool: [tool: ToolBlock]
+  openFile: [target: FileLinkTarget]
+}>()
 
 function toolCaption(tool: ToolBlock) {
   const base = toolLabel(tool.name || tool.title)
@@ -24,12 +33,36 @@ watch(() => props.running, (running) => {
   if (running) expanded.value = true
 }, { immediate: true })
 
+/* 推理阶段可能较久, 计时让"正在思考"看起来在动, 避免误以为卡死 */
+const elapsed = ref(0)
+let elapsedTimer: number | null = null
+watch(() => props.running, (running) => {
+  elapsed.value = 0
+  if (running) {
+    if (elapsedTimer === null) {
+      elapsedTimer = window.setInterval(() => { elapsed.value += 1 }, 1000)
+    }
+  } else if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}, { immediate: true })
+onBeforeUnmount(() => {
+  if (elapsedTimer !== null) window.clearInterval(elapsedTimer)
+})
+
 const text = computed(() =>
   props.message.blocks
     .filter((b): b is { kind: 'text'; text: string } => b.kind === 'text')
     .map((b) => b.text)
     .join('\n\n'),
 )
+/* 正文里能对应到左侧真实文件的路径 → 可点击链接; 点开由外层打开对应日志 */
+const linked = computed(() => linkifyFiles(text.value, props.fileTargets ?? []))
+function onDiagLink(index: string) {
+  const target = linked.value.targets[Number(index)]
+  if (target) emit('openFile', target)
+}
 const thoughts = computed(() =>
   props.message.blocks
     .filter((b): b is { kind: 'thought'; text: string } => b.kind === 'thought')
@@ -100,8 +133,10 @@ const fmt = (n: number) => n.toLocaleString('en-US')
       </div>
     </div>
 
-    <MarkdownView v-if="text" class="text" :text="text" />
-    <div v-else-if="running && !processCount" class="typing">正在思考…</div>
+    <MarkdownView v-if="text" class="text" :text="linked.text" @diag-link="onDiagLink" />
+    <div v-else-if="running && !processCount" class="typing">
+      正在思考… <span v-if="elapsed" class="elapsed">{{ elapsed }}s</span>
+    </div>
 
     <div v-if="kbBlock && (kbBlock.citations?.length || kbBlock.note)" class="kb">
       <button type="button" class="kb-head" @click="kbOpen = !kbOpen">
@@ -279,6 +314,10 @@ const fmt = (n: number) => n.toLocaleString('en-US')
 .typing {
   font-size: 12px;
   color: var(--text-4);
+}
+.typing .elapsed {
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
 }
 .err {
   color: var(--danger);

@@ -24,6 +24,14 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+class RegisterRequest(BaseModel):
+    """自助注册: 注册成功后自动加入 Free 团队."""
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=6, max_length=64)
+    display_name: str = Field(default="", max_length=64)
+    email: str = Field(default="", max_length=128)
+
+
 class UserInfo(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -127,11 +135,22 @@ class TeamInfo(BaseModel):
     my_role: str | None = None
     member_count: int = 0
     task_count: int = 0
+    is_system: bool = False   # 系统默认团队 (Free): 自动加入, 配置由平台管理员维护
+
+
+class TeamDiagnosisPolicy(BaseModel):
+    """智能诊断治理策略: 保留期与配额 (默认全部关闭)."""
+    retention_enabled: bool = False
+    retention_days: int = Field(default=30, ge=1, le=3650)
+    quota_enabled: bool = False
+    max_sessions_per_user: int = Field(default=50, ge=1, le=1000)
+    max_disk_mb_per_user: int = Field(default=2048, ge=1, le=1024 * 1024)
 
 
 class TeamDetail(TeamInfo):
     members: list[MemberInfo] = Field(default_factory=list)
     pending_applies: list["NoticeInfo"] = Field(default_factory=list)
+    diagnosis_policy: TeamDiagnosisPolicy = Field(default_factory=TeamDiagnosisPolicy)
 
 
 class InviteRequest(BaseModel):

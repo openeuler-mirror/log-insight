@@ -9,11 +9,14 @@ import Icon from '@/components/Icon.vue'
 const props = defineProps<{
   sessions: SessionInfo[]
   activeId: string
+  hasMore?: boolean
+  loadingMore?: boolean
 }>()
 const emit = defineEmits<{
   select: [session: SessionInfo]
   changed: []
   removed: [ids: string[]]
+  loadMore: []
 }>()
 
 const editingId = ref('')
@@ -193,6 +196,12 @@ async function remove(s: SessionInfo) {
           </button>
         </div>
       </div>
+      <button
+        v-if="props.hasMore"
+        class="hist-more"
+        :disabled="props.loadingMore"
+        @click="emit('loadMore')"
+      >{{ props.loadingMore ? '加载中…' : '加载更多' }}</button>
     </div>
   </div>
 </template>
@@ -252,6 +261,27 @@ async function remove(s: SessionInfo) {
   font-size: 12.5px;
   color: var(--text-4);
   text-align: center;
+}
+.hist-more {
+  display: block;
+  width: calc(100% - 12px);
+  margin: 6px;
+  padding: 7px 0;
+  border: none;
+  border-radius: var(--radius);
+  background: var(--surface-3);
+  color: var(--text-3);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.hist-more:hover:not(:disabled) {
+  background: var(--surface);
+  color: var(--text-1);
+}
+.hist-more:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 .hist-row {
   display: flex;

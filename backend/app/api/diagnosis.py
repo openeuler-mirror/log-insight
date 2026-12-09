@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (APIRouter, Depends, File, Form, HTTPException, Query,
+                     UploadFile, status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
@@ -39,9 +40,13 @@ from app.modules.agent.discovery import discover_models
 from app.modules.agent.probe import reasoning_options
 from app.modules.agent.providers import (PROVIDERS, default_model, display_name,
                                          normalize_model, spec_of)
+from app.modules.agent.registry import (DEFAULT_AGENT_ID, create_agent, get_agent,
+                                        list_agents)
 from app.modules.agent.service import (Attachment, list_skills, normalize_usage,
                                        runtime_ready, stream_prompt, workspace_dir)
 from app.modules.agent.trace import read_tool_trace
+from app.modules.diagnosis.policy import (disk_usage_bytes, enforce_session_quota,
+                                          team_policy)
 from app.modules.diagnosis.team_models import (default_model_row, resolve_team_model,
                                                team_models, user_teams)
 
@@ -56,6 +61,34 @@ ARCHIVE_EXT = {".zip", ".gz", ".tgz", ".tar", ".bz2", ".xz", ".7z"}
 
 # 本机目录导入: 单次请求文件数上限 (前端一次选择可能拆成多批)
 CLIENT_UPLOAD_MAX_FILES = 500
+
+# 后台清理任务: 持有引用防止被垃圾回收
+_BG_TASKS: set[asyncio.Task] = set()
+# rmtree 并发上限: 批量删除大量大会话时, 避免同时起过多线程耗尽 IO/句柄
+_RMTREE_MAX_CONCURRENCY = 4
+_rmtree_sem: asyncio.Semaphore | None = None
+
+
+def _get_rmtree_sem() -> asyncio.Semaphore:
+    global _rmtree_sem
+    if _rmtree_sem is None:
+        _rmtree_sem = asyncio.Semaphore(_RMTREE_MAX_CONCURRENCY)
+    return _rmtree_sem
+
+
+async def _rmtree_worker(path: Path) -> None:
+    async with _get_rmtree_sem():
+        await asyncio.to_thread(shutil.rmtree, path, True)
+
+
+def _rmtree_later(path: Path) -> None:
+    """响应返回后再删会话工作区.
+
+    文件多时 rmtree 在 Windows 上可能耗时数秒, 放在请求里会让删除按钮一直转圈;
+    用独立任务在后台线程执行, 既不阻塞事件循环, 也不占用这条连接. """
+    task = asyncio.create_task(_rmtree_worker(path))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
 
 
 def _safe_rel_path(raw: str) -> Path:
@@ -102,9 +135,10 @@ class FileRef(BaseModel):
 
 class SendMessage(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
-    files: list[FileRef] = Field(default_factory=list)
+    files: list[FileRef] = Field(default_factory=list, max_length=200)
     model_row_id: int | None = None
     reasoning: str = ""
+    agent_id: str = ""
 
 
 class BatchDeleteSessionsIn(BaseModel):
@@ -115,6 +149,12 @@ class TeamSelectionIn(BaseModel):
     team_id: int
     model_row_id: int
     reasoning: str = ""
+    agent_id: str = ""
+
+
+class CreateAgentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=300)
 
 
 class AgentSelectionIn(BaseModel):
@@ -281,8 +321,30 @@ def _config_status(cfg: DiagnosisUserConfig | None,
     }
 
 
+def _agent_options() -> list[dict]:
+    """已部署智能体清单: 默认智能体 + agents 目录扫描结果."""
+    return [profile.as_dict() for profile in list_agents()]
+
+
 async def _team_selection(db: AsyncSession, user: User, team_id: int):
     return await db.get(DiagnosisUserTeamSelection, (user.id, team_id))
+
+
+# 团队状态里读磁盘/子进程查找的结果缓存: 短时间不变, TTL 后过期重算,
+# 避免每次切换会话都重复扫智能体目录 / PATH 查找, 拖慢前端响应.
+_STATUS_CACHE_TTL_SECONDS = 30.0
+_status_cache: dict[str, tuple[float, object]] = {}
+
+
+async def _cached_status_call(key: str, fn, *args):
+    """把阻塞的磁盘/PATH 查找放进线程并缓存 TTL 秒, key 区分不同入参."""
+    now = time.monotonic()
+    hit = _status_cache.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    value = await asyncio.to_thread(fn, *args)
+    _status_cache[key] = (now + _STATUS_CACHE_TTL_SECONDS, value)
+    return value
 
 
 async def _team_status(db: AsyncSession, user: User, team_id: int | None = None) -> dict:
@@ -305,9 +367,16 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
         "key_hint": "",
         "permission": settings.AGENT_PERMISSION_MODE,
         "models": [],
-        "skills": list_skills(),
+        "skills": [],
+        "agentId": DEFAULT_AGENT_ID,
+        "agentName": "",
+        "agents": [],
     }
-    runtime_ok, runtime_reason = runtime_ready()
+    # 以下三项都要读磁盘(智能体目录/PATH 查找), 放线程里执行并加 TTL 缓存,
+    # 避免阻塞事件循环拖慢并发的会话切换请求
+    out["skills"] = await _cached_status_call("skills", list_skills)
+    out["agents"] = await _cached_status_call("agents", _agent_options)
+    runtime_ok, runtime_reason = await _cached_status_call("runtime_ready", runtime_ready)
     if not runtime_ok:
         out["reason"] = runtime_reason
         return out
@@ -329,6 +398,17 @@ async def _team_status(db: AsyncSession, user: User, team_id: int | None = None)
     out["teamId"] = team.id
     out["teamName"] = team.name
     sel = selections.get(team.id)
+    # 当前团队使用的智能体: 选择记录优先, 否则默认智能体
+    profile = get_agent(sel.agent_id) if sel and sel.agent_id else None
+    if profile is None:
+        profile = get_agent(DEFAULT_AGENT_ID)
+    if profile is not None:
+        out["agentId"] = profile.id
+        out["agentName"] = profile.name
+        out["skills"] = await _cached_status_call(f"skills:{profile.id}", list_skills, profile.id)
+        if not profile.available:
+            out["reason"] = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
+            return out
     row = None
     prow = None
     if sel and sel.model_row_id:
@@ -411,18 +491,30 @@ async def _visible_tasks(db: AsyncSession, user: User) -> list[Task]:
     return list((await db.execute(query)).scalars())
 
 
-def _files_of(task: Task) -> list[tuple[str, Path]]:
+# 单任务展开的最大文件数: 与文件树/附件解析保持一致, 避免超大目录全量枚举
+TASK_FILES_MAX = 200
+
+
+def _files_of(task: Task, limit: int = TASK_FILES_MAX) -> list[tuple[str, Path]]:
+    """按目录遍历收集前 limit 个文件 (目录名/文件名排序, 确定性 + 提前终止).
+
+    旧实现用 sorted(root.rglob("*")) 全量物化再截断, 单任务几十万文件时会
+    长时间阻塞并占用大量内存; 这里改为 os.walk 增量遍历, 凑够 limit 即返回。
+    """
     root = Path(task.storage_path)
     if not root.exists():
         return []
     if root.is_file():
         return [("", root)]
     out: list[tuple[str, Path]] = []
-    for p in sorted(root.rglob("*")):
-        if p.is_file():
-            out.append((str(p.relative_to(root)), p))
-            if len(out) >= 200:
-                break
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        rel_dir = Path(dirpath).relative_to(root)
+        prefix = "" if str(rel_dir) == "." else str(rel_dir) + os.sep
+        for name in sorted(filenames):
+            out.append((prefix + name, Path(dirpath) / name))
+            if len(out) >= limit:
+                return out
     return out
 
 
@@ -447,7 +539,8 @@ def _local_attachment(ref: FileRef) -> Attachment:
                       abs_path=path, size=path.stat().st_size)
 
 
-async def _attachment(db: AsyncSession, user: User, ref: FileRef) -> Attachment:
+async def _attachment(db: AsyncSession, user: User, ref: FileRef,
+                      file_cache: dict[uuid.UUID, list] | None = None) -> Attachment:
     if ref.task_id is None:
         return _local_attachment(ref)
     task = (await db.execute(select(Task).where(Task.id == ref.task_id))).scalar_one_or_none()
@@ -455,7 +548,13 @@ async def _attachment(db: AsyncSession, user: User, ref: FileRef) -> Attachment:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "日志任务不存在")
     if task.user_id != user.id and not is_platform_admin(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "无权访问该任务日志")
-    files = _files_of(task)
+    # 同一轮消息里引用同一任务的多个文件时, 只展开一次目录 (在 to_thread 中避免阻塞事件循环)
+    if file_cache is not None and task.id in file_cache:
+        files = file_cache[task.id]
+    else:
+        files = await asyncio.to_thread(_files_of, task)
+        if file_cache is not None:
+            file_cache[task.id] = files
     if not files:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "日志文件已不存在")
     rel, path = files[0]
@@ -477,23 +576,29 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-@router.post("/sessions/{session_id}/uploads")
+@router.get("/local-root")
+def local_root(user: Annotated[User, Depends(get_current_user)]):
+    """用户共享本机导入目录根: 文件树一次性绑定, 切换会话不再重载."""
+    root = (Path(settings.DATA_DIR) / "diagnosis" / "local" / str(user.id)).resolve()
+    return {"root": str(root), "exists": root.is_dir()}
+
+
+@router.post("/local/uploads")
 async def upload_client_files(
-    session_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: Annotated[User, Depends(get_current_user)],
     files: list[UploadFile] = File(...),
     paths: list[str] = Form(...),
     root_name: str = Form(""),
     force: bool = Form(False),
+    team_id: int = Form(0),
 ):
-    """导入浏览器所选本机目录/文件: 追加落盘到会话工作区, 返回工作区根路径.
+    """导入浏览器所选本机目录/文件: 追加落盘到用户共享本机目录, 返回目录根路径.
 
-    多次导入共用同一个工作区根(client), 同路径且内容一致的文件按 sha256 去重跳过;
-    前端以工作区根作为文件树根, 因此可以连续拖入多个目录/文件。
+    多次导入共用同一个共享根 (diagnosis/local/<user_id>), 同路径且内容一致的文件
+    按 sha256 去重跳过; 前端以共享根作为文件树根, 因此切换会话不再重新加载。
     force=True 时覆盖同路径副本(用于本机文件被外部改动后的同步, 大小可能不变)。
     """
-    s = await _load_session(db, user, session_id, manage=True)
     if not files:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "未选择文件")
     if len(files) != len(paths):
@@ -501,9 +606,14 @@ async def upload_client_files(
     if len(files) > CLIENT_UPLOAD_MAX_FILES:
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             f"单次最多导入 {CLIENT_UPLOAD_MAX_FILES} 个文件")
-    base = (Path(settings.DATA_DIR) / "diagnosis" / str(s.id) / "client").resolve()
+    base = (Path(settings.DATA_DIR) / "diagnosis" / "local" / str(user.id)).resolve()
     name = _safe_rel_path(root_name).name if root_name else ""
     budget = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    # 团队磁盘配额: 复用统一策略, 未指定团队/未启用时 limit=0 不校验
+    policy = team_policy(await db.get(Team, team_id)) if team_id else None
+    disk_limit = (policy["max_disk_mb_per_user"] * 1024 * 1024
+                  if policy and policy["quota_enabled"] else 0)
+    used = await disk_usage_bytes(user.id) if disk_limit else 0
     total = 0
     saved = 0
     skipped = 0
@@ -529,6 +639,11 @@ async def upload_client_files(
                         if total > budget:
                             raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                                                 "导入文件总大小超出限制")
+                        if disk_limit and used + total > disk_limit:
+                            raise HTTPException(
+                                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                f"本机导入目录已超出团队配额（{policy['max_disk_mb_per_user']} MB），"
+                                "请清理已导入文件")
                         digest.update(chunk)
                         await asyncio.to_thread(out.write, chunk)
                 # 去重: 以实际读到的字节数与内容哈希为准, 不信任 multipart 元数据里的 size
@@ -604,26 +719,51 @@ async def model_catalog(db: Annotated[AsyncSession, Depends(get_db)],
 async def update_selection(body: TeamSelectionIn,
                            db: Annotated[AsyncSession, Depends(get_db)],
                            user: Annotated[User, Depends(get_current_user)]):
-    """保存用户在某团队下的模型选择 (切换团队时各自记忆)."""
+    """保存用户在某团队下的模型与智能体选择 (切换团队时各自记忆)."""
     resolved = await resolve_team_model(db, user, body.team_id, body.model_row_id)
     if not resolved.ok:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, resolved.error)
+    agent_id = (body.agent_id or "").strip()
+    profile = get_agent(agent_id) if agent_id else None
+    if agent_id and profile is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "智能体不存在或已删除")
     reasoning = (body.reasoning or "").strip().lower()
     sel = await _team_selection(db, user, body.team_id)
     if sel is None:
         sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=body.team_id)
     changed = sel.model_row_id != resolved.model_row_id
     sel.model_row_id = resolved.model_row_id
+    if profile is not None:
+        # 记录显式选择的智能体; 未选择时保持原值 (空=默认智能体)
+        if (sel.agent_id or DEFAULT_AGENT_ID) != profile.id:
+            changed = True
+        sel.agent_id = profile.id
     sel.reasoning = reasoning if reasoning in THINKING_LEVELS else ""
     sel.updated_at = datetime.now(timezone.utc)
     db.add(sel)
     if changed:
-        # 换模型后重建 DSH 会话, 避免沿用旧路由
+        # 换模型/智能体后重建 DSH 会话, 避免沿用旧路由或旧指令
         await db.execute(sa_update(DiagnosisSession).where(
             DiagnosisSession.user_id == user.id,
             DiagnosisSession.team_id == body.team_id).values(dsh_session_id=""))
     await db.commit()
     return await _team_status(db, user, body.team_id)
+
+
+@router.get("/agents")
+async def agent_catalog(user: Annotated[User, Depends(get_current_user)]):
+    """已部署智能体清单 (默认智能体 + agents 目录), 所有登录用户可见."""
+    return {"agents": _agent_options()}
+
+
+@router.post("/agents", status_code=status.HTTP_201_CREATED)
+async def add_agent(body: CreateAgentIn,
+                    user: Annotated[User, Depends(get_current_user)]):
+    """平台管理员新增智能体: 在 agents 目录生成骨架, 下次扫描即生效."""
+    if not is_platform_admin(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "仅平台管理员可新增智能体")
+    profile = create_agent(name=body.name.strip(), description=body.description.strip())
+    return profile.as_dict()
 
 
 @router.get("/providers", deprecated=True)
@@ -767,13 +907,15 @@ async def update_config(body: AgentSelectionIn,
 async def list_sessions(db: Annotated[AsyncSession, Depends(get_db)],
                         user: Annotated[User, Depends(get_current_user)],
                         team_id: int | None = None,
-                        limit: int = Query(100, ge=1, le=200)):
-    """历史会话: 仅当前用户自己的会话, 按更新时间倒序."""
+                        limit: int = Query(100, ge=1, le=200),
+                        offset: int = Query(0, ge=0)):
+    """历史会话: 仅当前用户自己的会话, 按更新时间倒序, 支持 offset 分页."""
     query = select(DiagnosisSession).where(DiagnosisSession.user_id == user.id)
     if team_id is not None:
         query = query.where(DiagnosisSession.team_id == team_id)
     rows = list((await db.execute(
-        query.order_by(DiagnosisSession.updated_at.desc()).limit(limit))).scalars().all())
+        query.order_by(DiagnosisSession.updated_at.desc())
+        .offset(offset).limit(limit))).scalars().all())
     if not rows:
         return []
 
@@ -797,6 +939,7 @@ async def create_session(body: SessionCreate,
                          user: Annotated[User, Depends(get_current_user)]):
     status_info = await _team_status(db, user, body.team_id)
     team_id = int(status_info.get("teamId") or 0) or None
+    await enforce_session_quota(db, user.id, team_id)
     s = DiagnosisSession(
         user_id=user.id, title=(body.title.strip() or "新的诊断"),
         team_id=team_id, provider=status_info.get("provider") or "",
@@ -826,7 +969,8 @@ async def patch_session(session_id: uuid.UUID, body: SessionPatch,
     if body.local_root is not None:
         s.local_root = body.local_root.strip()
     if body.selected_files is not None:
-        if len(body.selected_files) > 200:
+        # 上限与前端单次导入上限(2000)对齐: 以前限 200 会让"全选整个目录"直接 400
+        if len(body.selected_files) > 2000:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "勾选文件过多")
         # 只保留文件栏需要的字段, 防止客户端塞入任意结构; 单字段限长与 local_root 一致
         keys = ("id", "name", "path", "size")
@@ -871,10 +1015,8 @@ async def delete_session(session_id: uuid.UUID,
     await db.execute(sa_delete(DiagnosisMessage).where(DiagnosisMessage.session_id == s.id))
     await db.delete(s)
     await db.commit()
-    # 连同会话工作区(含本机目录导入的副本)一起清理, 避免磁盘无限增长;
-    # rmtree 可能遍历大量文件, 放到线程里执行避免阻塞事件循环
-    await asyncio.to_thread(
-        shutil.rmtree, Path(settings.DATA_DIR) / "diagnosis" / str(sid), True)
+    # 工作区(含本机目录导入的副本)后台清理, 不让用户等文件删完
+    _rmtree_later(Path(settings.DATA_DIR) / "diagnosis" / str(sid))
     return {"detail": "会话已删除"}
 
 
@@ -894,15 +1036,8 @@ async def batch_delete_sessions(body: BatchDeleteSessionsIn,
     await db.execute(sa_delete(DiagnosisMessage).where(DiagnosisMessage.session_id.in_(ids)))
     await db.execute(sa_delete(DiagnosisSession).where(DiagnosisSession.id.in_(ids)))
     await db.commit()
-    # 工作区清理放线程池执行, 避免大量文件删除阻塞事件循环;
-    # 分批提交 (8 个/批) 以免占满共享 to_thread 线程池, 拖慢同期的上传写入等操作
-    pending = list(ids)
-    while pending:
-        batch, pending = pending[:8], pending[8:]
-        await asyncio.gather(*(
-            asyncio.to_thread(shutil.rmtree, Path(settings.DATA_DIR) / "diagnosis" / str(sid), True)
-            for sid in batch
-        ))
+    for sid in ids:
+        _rmtree_later(Path(settings.DATA_DIR) / "diagnosis" / str(sid))
     return {"deleted": len(ids)}
 
 
@@ -911,9 +1046,11 @@ async def list_messages(session_id: uuid.UUID,
                         db: Annotated[AsyncSession, Depends(get_db)],
                         user: Annotated[User, Depends(get_current_user)]):
     await _load_session(db, user, session_id)
+    # 取最新 500 条 (而非最早 500 条): 会话聊久了也不至于看不到新消息
     rows = (await db.execute(
         select(DiagnosisMessage).where(DiagnosisMessage.session_id == session_id)
-        .order_by(DiagnosisMessage.id.asc()).limit(500))).scalars().all()
+        .order_by(DiagnosisMessage.id.desc()).limit(500))).scalars().all()
+    rows = list(reversed(rows))
     await _pin_existing_report(db, session_id, list(rows))
     return [_message_info(m) for m in rows]
 
@@ -944,7 +1081,8 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
     if not text:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "问题不能为空")
 
-    attachments = [await _attachment(db, user, ref) for ref in body.files]
+    file_cache: dict[uuid.UUID, list] = {}
+    attachments = [await _attachment(db, user, ref, file_cache) for ref in body.files]
 
     team_id = sess.team_id
     model_row_id = body.model_row_id
@@ -980,12 +1118,27 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
         reasoning = sess.reasoning   # 继续历史会话: 沿用当时的推理强度
     if not reasoning and sel is not None:
         reasoning = sel.reasoning or ""
+    # 智能体: 显式传入 > 团队记忆 > 会话记录 > 默认
+    requested_agent = (body.agent_id or "").strip()
+    profile = get_agent(requested_agent) if requested_agent else None
+    if profile is None:
+        remembered = ((sel.agent_id if sel else "") or sess.agent or DEFAULT_AGENT_ID)
+        profile = get_agent(remembered) or get_agent(DEFAULT_AGENT_ID)
+    agent_id = profile.id if profile is not None else DEFAULT_AGENT_ID
     if body.model_row_id and team_id and resolved and resolved.ok:
         sel = await _team_selection(db, user, team_id)
         if sel is None:
             sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=team_id)
         sel.model_row_id = resolved.model_row_id
         sel.reasoning = reasoning
+        sel.updated_at = datetime.now(timezone.utc)
+        db.add(sel)
+
+    if body.agent_id and team_id:
+        sel = await _team_selection(db, user, team_id)
+        if sel is None:
+            sel = DiagnosisUserTeamSelection(user_id=user.id, team_id=team_id)
+        sel.agent_id = agent_id
         sel.updated_at = datetime.now(timezone.utc)
         db.add(sel)
 
@@ -999,6 +1152,11 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
         sess.model = resolved.model
         sess.model_name = resolved.model_name
         sess.reasoning = reasoning
+    if profile is not None:
+        if sess.agent and sess.agent != agent_id:
+            # 换智能体后重建 DSH 会话, 避免沿用旧指令上下文
+            sess.dsh_session_id = ""
+        sess.agent = agent_id
     sess.updated_at = datetime.now(timezone.utc)
 
     user_msg = DiagnosisMessage(
@@ -1012,9 +1170,11 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
     await db.commit()
     await db.refresh(user_msg)
 
-    ready, reason = runtime_ready()
+    ready, reason = runtime_ready(agent_id)
     if not ready:
         block_reason = reason
+    elif profile is not None and not profile.available:
+        block_reason = f"智能体「{profile.name}」运行时未安装, 请检查后台部署"
     elif resolved is None or not resolved.ok:
         block_reason = resolved.error if resolved else "请先在团队「大模型」中启用模型"
     elif not key:
@@ -1065,7 +1225,7 @@ async def send_message(session_id: uuid.UUID, body: SendMessage,
                                       api_key=key, model=model, provider=provider,
                                       model_name=model_name,
                                       api_base=api_base, protocol=protocol,
-                                      reasoning=reasoning,
+                                      reasoning=reasoning, agent_id=agent_id,
                                       kb_selected=bool(kb_ids)):
             etype = ev.get("type")
             if etype in ("text", "thought"):
@@ -1253,7 +1413,8 @@ async def _pin_existing_report(db: AsyncSession, session_id: uuid.UUID,
     for src in present:
         dest = dest_dir / src.name
         if not dest.is_file():
-            shutil.copy2(src, dest)
+            # 报告可能较大, 复制放线程里, 避免打开会话时阻塞事件循环
+            await asyncio.to_thread(shutil.copy2, src, dest)
         blocks.append({
             "kind": "artifact",
             "name": src.name,
@@ -1320,9 +1481,10 @@ async def tool_trace(session_id: uuid.UUID,
 async def file_tree(db: Annotated[AsyncSession, Depends(get_db)],
                     user: Annotated[User, Depends(get_current_user)]):
     tasks = await _visible_tasks(db, user)
+    # 每个任务的目录展开放线程池并发执行, 避免上百个任务串行同步扫描阻塞事件循环
+    scanned = await asyncio.gather(*(asyncio.to_thread(_files_of, task) for task in tasks))
     nodes = []
-    for task in tasks:
-        files = _files_of(task)
+    for task, files in zip(tasks, scanned):
         if not files:
             continue
         children = [{

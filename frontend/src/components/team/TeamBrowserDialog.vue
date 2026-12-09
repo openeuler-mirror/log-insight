@@ -125,6 +125,7 @@ async function create() {
         <div v-for="t in filtered" :key="t.id" class="o-card team-card">
           <div class="team-head">
             <div class="team-name" :title="t.name">{{ t.name }}</div>
+            <span v-if="t.isSystem" class="o-badge o-badge--outline">系统</span>
             <span v-if="myRole(t)" class="o-badge o-badge--brand">我 · {{ teamRoleById(myRole(t)!)?.name }}</span>
           </div>
           <div class="team-desc" :title="t.desc">{{ t.desc || '—' }}</div>
@@ -137,6 +138,7 @@ async function create() {
             <button v-if="canEnter(t)" class="o-btn o-btn--sm o-btn--primary enter-btn" @click="enter(t)">
               <span class="btn-ico">进入<Icon name="arrow-right" :size="12" /></span>
             </button>
+            <span v-else-if="t.isSystem" class="o-badge o-badge--outline">注册后自动加入</span>
             <button
               v-else
               class="o-btn o-btn--sm"

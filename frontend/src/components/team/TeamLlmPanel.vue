@@ -20,7 +20,8 @@ import {
 } from '@/api/teamLlm'
 import TeamModelDialog from './TeamModelDialog.vue'
 
-const props = defineProps<{ teamId: number }>()
+/* readonly: 系统默认团队 (Free) 的成员可查看配置, 但只有管理员能修改 */
+const props = defineProps<{ teamId: number; readonly?: boolean }>()
 
 const providers = ref<TeamProvider[]>([])
 const provider = ref('')
@@ -302,6 +303,7 @@ function onModelsChanged() {
         <p>团队统一维护供应商连接与启用模型；成员在智能诊断输入框中选择已启用模型。</p>
       </div>
       <button
+        v-if="!readonly"
         class="o-btn o-btn--primary"
         :disabled="!connected"
         :title="connected ? '从供应商读取模型并勾选' : '请先连接供应商'"
@@ -309,6 +311,10 @@ function onModelsChanged() {
       >
         选择模型
       </button>
+    </div>
+
+    <div v-if="readonly" class="ro-tip">
+      只读：团队大模型配置由管理员统一维护，成员可查看但不能修改。
     </div>
 
     <div class="llm-card">
@@ -325,7 +331,7 @@ function onModelsChanged() {
             {{ connected ? (current?.source === 'platform' ? '平台默认 Key' : `已连接 ${current?.keyHint}`) : '未连接' }}
           </span>
           <button
-            v-if="current?.source === 'team'"
+            v-if="!readonly && current?.source === 'team'"
             class="link danger"
             :disabled="busy"
             @click="disconnect"
@@ -345,9 +351,10 @@ function onModelsChanged() {
             type="password"
             autocomplete="off"
             spellcheck="false"
+            :disabled="readonly"
             :placeholder="connected ? '留空保持不变' : 'sk-...'"
           />
-          <button class="o-btn" :disabled="busy" @click="connect">
+          <button v-if="!readonly" class="o-btn" :disabled="busy" @click="connect">
             {{ busy ? '保存中…' : connected ? '保存连接' : '连接' }}
           </button>
         </div>
@@ -356,13 +363,13 @@ function onModelsChanged() {
 
       <div class="form-row">
         <label>接口地址</label>
-        <input v-model="apiBase" class="o-input" :placeholder="current?.defaultBase || 'https://gateway/v1'" />
+        <input v-model="apiBase" class="o-input" :disabled="readonly" :placeholder="current?.defaultBase || 'https://gateway/v1'" />
         <span class="hint">{{ requiresBase ? '自定义网关必填' : '留空使用供应商默认地址' }}</span>
       </div>
 
       <div v-if="protocols.length > 1" class="form-row">
         <label>接口协议</label>
-        <select v-model="protocol" class="o-select">
+        <select v-model="protocol" class="o-select" :disabled="readonly">
           <option value="messages">Messages（Anthropic / DeepSeek）</option>
           <option value="chat-completions">Chat Completions（OpenAI 兼容）</option>
         </select>
@@ -388,16 +395,16 @@ function onModelsChanged() {
         <label>知识库 Rerank</label>
         <p class="hint" style="margin:0 0 8px">各知识库召回合并后统一打分；未配置时使用融合分。权限同大模型管理。</p>
         <label class="row" style="gap:8px;margin-bottom:8px">
-          <input v-model="rrEnabled" type="checkbox" />
+          <input v-model="rrEnabled" type="checkbox" :disabled="readonly" />
           <span>启用团队 Rerank</span>
         </label>
         <div class="form-row" style="margin:0">
           <label>模型 ID</label>
-          <input v-model="rrModel" class="o-input" placeholder="如 rerank-v3 / bge-reranker" />
+          <input v-model="rrModel" class="o-input" :disabled="readonly" placeholder="如 rerank-v3 / bge-reranker" />
         </div>
         <div class="form-row" style="margin:8px 0 0">
           <label>接口地址</label>
-          <input v-model="rrBase" class="o-input" placeholder="https://api.example.com/v1" />
+          <input v-model="rrBase" class="o-input" :disabled="readonly" placeholder="https://api.example.com/v1" />
         </div>
         <div class="form-row" style="margin:8px 0 0">
           <label>API Key</label>
@@ -407,9 +414,10 @@ function onModelsChanged() {
               class="o-input"
               type="password"
               autocomplete="off"
+              :disabled="readonly"
               :placeholder="rerank?.hasKey ? `留空保持 ${rerank.keyHint}` : 'sk-...'"
             />
-            <button class="o-btn" :disabled="rrBusy" @click="saveRerank">
+            <button v-if="!readonly" class="o-btn" :disabled="rrBusy" @click="saveRerank">
               {{ rrBusy ? '保存中…' : '保存 Rerank' }}
             </button>
           </div>
@@ -498,6 +506,14 @@ function onModelsChanged() {
   margin-top: 4px;
   font-size: 12.5px;
   color: var(--text-3);
+}
+.ro-tip {
+  font-size: 12.5px;
+  color: var(--text-2);
+  background: var(--primary-tint);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 8px 12px;
 }
 .llm-card {
   border: 1px solid var(--border);

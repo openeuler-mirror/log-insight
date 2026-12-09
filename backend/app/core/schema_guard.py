@@ -39,6 +39,9 @@ _GUARDS: list[tuple[str, str]] = [
     ("ALTER TABLE users ADD COLUMN IF NOT EXISTS title VARCHAR(64) DEFAULT ''", "users.title"),
     ("ALTER TABLE users ADD COLUMN IF NOT EXISTS dept VARCHAR(64) DEFAULT ''", "users.dept"),
     ("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_hue INTEGER DEFAULT 212", "users.avatar_hue"),
+    # 用户名/邮箱不区分大小写唯一 (应用层查重用 lower(), DB 级函数唯一索引兜底并发注册)
+    ("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username_lower ON users (lower(username))", "users.username 不区分大小写唯一"),
+    ("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower ON users (lower(email))", "users.email 不区分大小写唯一"),
     # rules 表: 归属团队 (NULL=平台通用规则, 非空=团队专属规则)
     ("ALTER TABLE rules ADD COLUMN IF NOT EXISTS team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE", "rules.team_id"),
     ("CREATE INDEX IF NOT EXISTS ix_rules_team_id ON rules (team_id)", "rules.team_id 索引"),
@@ -50,18 +53,29 @@ _GUARDS: list[tuple[str, str]] = [
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS provider VARCHAR(32) NOT NULL DEFAULT ''", "diagnosis_sessions.provider"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS model_name VARCHAR(128) NOT NULL DEFAULT ''", "diagnosis_sessions.model_name"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS reasoning VARCHAR(16) NOT NULL DEFAULT ''", "diagnosis_sessions.reasoning"),
+    ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS agent VARCHAR(64) NOT NULL DEFAULT ''", "diagnosis_sessions.agent"),
     ("CREATE INDEX IF NOT EXISTS ix_diagnosis_sessions_team_id ON diagnosis_sessions (team_id)", "diagnosis_sessions.team_id 索引"),
     # 知识库: 团队 Rerank + 诊断会话勾选
     ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS kb_rerank_config JSONB DEFAULT '{}'::jsonb", "teams.kb_rerank_config"),
+    # 系统默认团队 (Free): 新增账号自动加入, 配置由平台管理员统一维护
+    ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS is_system BOOLEAN NOT NULL DEFAULT FALSE", "teams.is_system"),
+    # 智能诊断治理: 团队级会话保留期与配额 (默认 {} 表示关闭)
+    ("ALTER TABLE teams ADD COLUMN IF NOT EXISTS diagnosis_policy JSONB NOT NULL DEFAULT '{}'::jsonb", "teams.diagnosis_policy"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS selected_kb_ids JSONB DEFAULT '[]'::jsonb", "diagnosis_sessions.selected_kb_ids"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS kb_top_k INTEGER DEFAULT 10", "diagnosis_sessions.kb_top_k"),
     # 诊断会话绑定的本地目录与勾选文件
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS local_root VARCHAR(512) DEFAULT ''", "diagnosis_sessions.local_root"),
     ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS selected_files JSONB DEFAULT '[]'::jsonb", "diagnosis_sessions.selected_files"),
+    # 诊断会话工作区字节数缓存 (配额统计走该字段, 避免每次上传全量遍历目录)
+    ("ALTER TABLE diagnosis_sessions ADD COLUMN IF NOT EXISTS workspace_bytes BIGINT DEFAULT 0", "diagnosis_sessions.workspace_bytes"),
+    ("CREATE INDEX IF NOT EXISTS ix_diagnosis_sessions_user_team_updated "
+     "ON diagnosis_sessions (user_id, team_id, updated_at)", "diagnosis_sessions 会话列表复合索引"),
     # 知识库目录导入: 保留原始目录层级
     ("ALTER TABLE kb_documents ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_documents.rel_path"),
     ("ALTER TABLE kb_ingest_items ADD COLUMN IF NOT EXISTS rel_path VARCHAR(512) DEFAULT ''", "kb_ingest_items.rel_path"),
     ("CREATE INDEX IF NOT EXISTS ix_kb_documents_rel_path ON kb_documents (rel_path varchar_pattern_ops)", "kb_documents.rel_path 前缀索引"),
+    # 智能诊断: 已部署智能体选择
+    ("ALTER TABLE diagnosis_user_team_selections ADD COLUMN IF NOT EXISTS agent_id VARCHAR(64) NOT NULL DEFAULT ''", "diagnosis_user_team_selections.agent_id"),
     ("""CREATE TABLE IF NOT EXISTS team_embed_models (
         id SERIAL PRIMARY KEY,
         team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,

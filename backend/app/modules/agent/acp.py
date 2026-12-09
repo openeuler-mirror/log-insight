@@ -41,12 +41,14 @@ class AcpConnection:
         env: dict[str, str],
         on_update: UpdateHandler,
         on_permission: PermissionHandler | None = None,
+        connect_timeout: float = 30,
     ) -> None:
         self.command = command
         self.cwd = cwd
         self.env = env
         self.on_update = on_update
         self.on_permission = on_permission
+        self.connect_timeout = connect_timeout
         self.proc: asyncio.subprocess.Process | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future] = {}
@@ -78,7 +80,7 @@ class AcpConnection:
         await self.request("initialize", {
             "protocolVersion": 1,
             "clientCapabilities": {"terminal": False},
-        }, timeout=30)
+        }, timeout=self.connect_timeout)
 
     async def close(self) -> None:
         self._closed = True
@@ -137,7 +139,7 @@ class AcpConnection:
         return await self.request("session/new", {
             "cwd": str(cwd),
             "mcpServers": mcp_servers or [],
-        }, timeout=30)
+        }, timeout=self.connect_timeout)
 
     async def resume_session(self, session_id: str, cwd: Path,
                              mcp_servers: list[dict] | None = None) -> dict:
@@ -146,7 +148,7 @@ class AcpConnection:
             "sessionId": session_id,
             "cwd": str(cwd),
             "mcpServers": mcp_servers or [],
-        }, timeout=30)
+        }, timeout=self.connect_timeout)
 
     async def close_session(self, session_id: str) -> None:
         await self.request("session/close", {"sessionId": session_id}, timeout=15)

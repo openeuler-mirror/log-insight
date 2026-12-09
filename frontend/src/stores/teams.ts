@@ -13,6 +13,8 @@ export interface TeamInfo {
   myRole?: string | null
   memberCount: number
   taskCount: number
+  /** 系统默认团队 (Free): 自动加入, 大模型/规则集由平台管理员统一配置 */
+  isSystem?: boolean
 }
 
 export interface MemberInfo {
@@ -44,6 +46,24 @@ export interface TeamNotice {
 export interface TeamDetail extends TeamInfo {
   members: MemberInfo[]
   pendingApplies: TeamNotice[]
+  diagnosisPolicy?: TeamDiagnosisPolicy
+}
+
+/** 智能诊断治理: 会话保留期与配额 (默认全部关闭) */
+export interface TeamDiagnosisPolicy {
+  retentionEnabled: boolean
+  retentionDays: number
+  quotaEnabled: boolean
+  maxSessionsPerUser: number
+  maxDiskMbPerUser: number
+}
+
+export const DEFAULT_DIAGNOSIS_POLICY: TeamDiagnosisPolicy = {
+  retentionEnabled: false,
+  retentionDays: 30,
+  quotaEnabled: false,
+  maxSessionsPerUser: 50,
+  maxDiskMbPerUser: 2048,
 }
 
 export const useTeamsStore = defineStore('teams', {
@@ -118,6 +138,16 @@ export const useTeamsStore = defineStore('teams', {
     async updateTeam(id: string | number, name: string, desc: string) {
       await put(`/teams/${id}`, { name, desc })
     },
+    /* 智能诊断策略: 请求体保持后端 snake_case, 响应由 http 层驼峰化 */
+    async updateDiagnosisPolicy(id: string | number, p: TeamDiagnosisPolicy) {
+      await put(`/teams/${id}/diagnosis-policy`, {
+        retention_enabled: p.retentionEnabled,
+        retention_days: p.retentionDays,
+        quota_enabled: p.quotaEnabled,
+        max_sessions_per_user: p.maxSessionsPerUser,
+        max_disk_mb_per_user: p.maxDiskMbPerUser,
+      })
+    },
     async deleteTeam(id: string | number) {
       await del(`/teams/${id}`)
       delete this.details[String(id)]
@@ -127,6 +157,16 @@ export const useTeamsStore = defineStore('teams', {
         const next = useRbacStore().isPlatformAdmin
           ? this.teams[0]
           : this.teams.find((t) => !!this.myRoleOf(t.id))
+        this.setActiveTeam(next?.id ?? null)
+      }
+    },
+    /* 主动退出团队; 无其他团队时后端自动加入 Free, 这里同步刷新我的团队角色 */
+    async leaveTeam(id: string | number) {
+      await post(`/teams/${id}/leave`)
+      delete this.details[String(id)]
+      await Promise.all([this.fetchTeams(), useRbacStore().fetchMe()])
+      if (String(this.activeTeamId) === String(id)) {
+        const next = this.teams.find((t) => t.isSystem) ?? this.teams[0]
         this.setActiveTeam(next?.id ?? null)
       }
     },
